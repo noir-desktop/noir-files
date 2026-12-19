@@ -798,12 +798,8 @@ pub fn build(app: &adw::Application) {
         };
         let open = gio::SimpleAction::new("open-selection", None);
         open.connect_activate(move |_, _| {
-            if let Some(entry) = selected_entries(&ctx.store, &ctx.selection)
-                .into_iter()
-                .next()
-            {
-                activate_entry(&actx, &entry);
-            }
+            let entries = selected_entries(&ctx.store, &ctx.selection);
+            open_entries(&actx, &entries);
         });
         window.add_action(&open);
 
@@ -1015,6 +1011,24 @@ fn activate_entry(ctx: &ActivateContext, entry: &Entry) {
         }
     } else {
         open_file(&ctx.toasts, entry);
+    }
+}
+
+/// Open the selection: one entry behaves like double-click, several
+/// open every file and skip folders with a toast.
+fn open_entries(ctx: &ActivateContext, entries: &[Entry]) {
+    match entries {
+        [] => {}
+        [only] => activate_entry(ctx, only),
+        many => {
+            for entry in many.iter().filter(|entry| !entry.is_dir) {
+                open_file(&ctx.toasts, entry);
+            }
+            if many.iter().any(|entry| entry.is_dir) {
+                ctx.toasts
+                    .add_toast(adw::Toast::new("Select one folder to open it"));
+            }
+        }
     }
 }
 
@@ -1624,11 +1638,56 @@ fn rename_flow(ctx: &NavContext, window: &adw::ApplicationWindow) {
     });
 }
 
-/// Copy or move the selected item into a chosen folder.
+/// Run `op` for one entry after another, counting successes.
+/// One failing item never stops the rest.
+async fn run_per_item<Fut>(entries: &[Entry], op: impl Fn(&Entry) -> Fut) -> (usize, usize)
+where
+    Fut: std::future::Future<Output = Result<(), glib::Error>>,
+{
+    let mut done = 0;
+    for entry in entries {
+        if op(entry).await.is_ok() {
+            done += 1;
+        }
+    }
+    (done, entries.len())
+}
+
+/// Copy or move one entry into `destination`, never overwriting.
+async fn copy_move_one(
+    destination: &gio::File,
+    entry: &Entry,
+    is_move: bool,
+) -> Result<(), glib::Error> {
+    let source = gio::File::for_uri(&entry.uri);
+    let target = destination.child(&entry.name);
+    if is_move {
+        let (op, _progress) = source.move_future(
+            &target,
+            gio::FileCopyFlags::empty(),
+            glib::Priority::DEFAULT,
+        );
+        op.await
+    } else {
+        copy_recursive(source, target, entry.is_dir).await
+    }
+}
+
+/// Copy or move every selected item into one chosen folder.
+/// A name that already exists in the destination is skipped for that
+/// item and never overwritten; the toast counts.
 fn copy_move_flow(ctx: &NavContext, window: &adw::ApplicationWindow, is_move: bool) {
-    let Some((_, entry)) = writable_target(ctx) else {
+    let entries = selected_entries(&ctx.store, &ctx.selection);
+    if entries.is_empty() {
+        return;
+    }
+    let current = ctx.state.borrow().current();
+    let Some(current) = current else {
         return;
     };
+    if !allows_ops(&current) {
+        return;
+    }
     let ctx = ctx.clone();
     let window = window.clone();
     glib::spawn_future_local(async move {
@@ -1637,35 +1696,47 @@ fn copy_move_flow(ctx: &NavContext, window: &adw::ApplicationWindow, is_move: bo
         let Ok(destination) = dialog.select_folder_future(Some(&window)).await else {
             return;
         };
-        let name = entry.name.clone();
-        if let Some(local) = destination.path()
-            && ops::unique_target(&local, &name).is_err()
-        {
-            ctx.toasts
-                .add_toast(adw::Toast::new("Already exists in the destination"));
+        // One item keeps the old behavior: reselect the copy and report
+        // an existing name before touching anything local.
+        if entries.len() == 1 {
+            let entry = &entries[0];
+            if let Some(local) = destination.path()
+                && ops::unique_target(&local, &entry.name).is_err()
+            {
+                ctx.toasts
+                    .add_toast(adw::Toast::new("Already exists in the destination"));
+                return;
+            }
+            let target = destination.child(&entry.name);
+            let what = if is_move {
+                "Cannot move"
+            } else {
+                "Cannot copy"
+            };
+            match copy_move_one(&destination, entry, is_move).await {
+                Ok(()) => reload_selecting(&ctx, Some(target.uri().to_string())),
+                Err(err) if ops::already_exists(&err) => ctx
+                    .toasts
+                    .add_toast(adw::Toast::new("Already exists in the destination")),
+                Err(err) => ctx.toasts.add_toast(adw::Toast::new(&op_error(what, &err))),
+            }
             return;
         }
-        let source = gio::File::for_uri(&entry.uri);
-        let target = destination.child(&name);
-        let flags = gio::FileCopyFlags::empty();
-        let result = if is_move {
-            let (op, _progress) = source.move_future(&target, flags, glib::Priority::DEFAULT);
-            op.await
+        let (done, total) = run_per_item(&entries, |entry| {
+            let destination = destination.clone();
+            let entry = entry.clone();
+            async move { copy_move_one(&destination, &entry, is_move).await }
+        })
+        .await;
+        let verb = if is_move { "moved" } else { "copied" };
+        if done == total {
+            let text = format!("{done} items {verb}");
+            ctx.toasts.add_toast(adw::Toast::new(&text));
         } else {
-            copy_recursive(source, target.clone(), entry.is_dir).await
-        };
-        let what = if is_move {
-            "Cannot move"
-        } else {
-            "Cannot copy"
-        };
-        match result {
-            Ok(()) => reload_selecting(&ctx, Some(target.uri().to_string())),
-            Err(err) if ops::already_exists(&err) => ctx
-                .toasts
-                .add_toast(adw::Toast::new("Already exists in the destination")),
-            Err(err) => ctx.toasts.add_toast(adw::Toast::new(&op_error(what, &err))),
+            let text = format!("{done} of {total} items {verb}");
+            ctx.toasts.add_toast(adw::Toast::new(&text));
         }
+        reload_selecting(&ctx, None);
     });
 }
 
@@ -1733,24 +1804,26 @@ fn trash_flow(ctx: &NavContext, window: &adw::ApplicationWindow) {
         if !dialogs::confirm_trash(&window, &label).await {
             return;
         }
-        let total = entries.len();
-        let mut done = 0;
-        let mut last_err: Option<glib::Error> = None;
-        for entry in &entries {
-            let file = gio::File::for_uri(&entry.uri);
+        // One item keeps the old texts, including the detailed error.
+        if entries.len() == 1 {
+            let file = gio::File::for_uri(&entries[0].uri);
             match file.trash_future(glib::Priority::DEFAULT).await {
-                Ok(()) => done += 1,
-                Err(err) => last_err = Some(err),
+                Ok(()) => {
+                    ctx.toasts.add_toast(adw::Toast::new("Moved to Trash"));
+                }
+                Err(err) => ctx
+                    .toasts
+                    .add_toast(adw::Toast::new(&op_error("Cannot move to Trash", &err))),
             }
+            reload_selecting(&ctx, None);
+            return;
         }
-        if total == 1 {
-            if done == 1 {
-                ctx.toasts.add_toast(adw::Toast::new("Moved to Trash"));
-            } else if let Some(err) = last_err {
-                ctx.toasts
-                    .add_toast(adw::Toast::new(&op_error("Cannot move to Trash", &err)));
-            }
-        } else if done == total {
+        let (done, total) = run_per_item(&entries, |entry| {
+            let file = gio::File::for_uri(&entry.uri);
+            async move { file.trash_future(glib::Priority::DEFAULT).await }
+        })
+        .await;
+        if done == total {
             let text = format!("{done} items moved to Trash");
             ctx.toasts.add_toast(adw::Toast::new(&text));
         } else {
