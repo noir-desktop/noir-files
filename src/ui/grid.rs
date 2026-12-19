@@ -24,7 +24,7 @@ pub fn build_grid(
     let setup_icons = Rc::clone(icons);
     factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("grid item");
-        let cell = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let cell = gtk::Box::new(gtk::Orientation::Vertical, 4);
         cell.add_css_class("grid-cell");
         cell.set_size_request(96, -1);
         let icon = gtk::Image::new();

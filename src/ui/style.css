@@ -118,9 +118,27 @@ window {
 
 .grid-cell {
   min-width: 96px;
-  padding: 10px 4px 8px;
+  padding: 6px 2px;
   border-radius: 8px;
   border: 1px solid transparent;
+}
+
+/* Neutralize the theme's grid child chrome: the Paper draws only our
+   own cell border, so the theme must not add padding, focus rings,
+   selection tints or inset rings around or inside our cells. */
+gridview > child,
+gridview > child:hover,
+gridview > child:active,
+gridview > child:selected,
+gridview > child:focus:focus-visible {
+  padding: 0;
+  background: none;
+  box-shadow: none;
+  outline: none;
+}
+
+gridview:focus:focus-visible {
+  outline: none;
 }
 
 .grid-cell.selected {
