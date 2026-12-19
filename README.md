@@ -1,62 +1,69 @@
 # noir-files
 
-Throwaway POC of a desktop file manager in Rust and GTK4 with the Terminal Noir theme.
+File manager in Rust and GTK4 with the Terminal Noir theme.
 
-## Status
+![noir-files file manager preview](assets/preview.png)
 
-All 8 tasks are done. The window lists the real files in Home (name, size,
-relative date), folders first, hidden files included. It has navigation
-history, places, pathbar, filter with a selection pill, grid view persisted
-per folder, context-menu file operations (open, rename, copy, move, trash,
-new folder, copy path), a fixed-width sidebar with Home, Trash, Network,
-bookmarks and mounted servers, GVfs network browsing with connect and
-disconnect, and live reload.
+> Status: throwaway proof of concept proving the Rust + GTK4 stack and the Terminal Noir desktop screens, outside the main `noir-desktop` roadmap.
 
-## Live reload
+## Why
 
-The current folder is watched with a GIO directory monitor. External
-changes reload the listing 150 ms after the last event (debounced), keeping
-the selection when the file is still there. The sidebar watches the
-bookmarks file the same way and refreshes when it changes outside the app.
+Wayland desktop setups built around the Terminal Noir palette lack a native file manager that shares the exact surface steps, monospace metadata, and amber selection model without carrying tabs, plugin hosts, or heavy toolbars. Web wrappers like Tauri or Electron require reimplementing Trash, MIME detection, directory monitoring, and GVfs mounts that GIO already provides out of the box.
 
-## Run
+## Features
+
+- Browse real local directories in list (`ColumnView`) or icon grid (`GridView`) views, persisted per user config.
+- Filter the current folder live (`Ctrl+F`) with a floating selection pill showing the selected entry and size.
+- Navigate using history (`Back`/`Forward`), clickable breadcrumb segments, `Backspace`, and native XDG places (`Desktop`, `Documents`, `Downloads`, `Pictures`, `Music`, `Videos`, `Trash`).
+- Create folders, rename, copy recursively, move, and trash items asynchronously via GIO without freezing large folders.
+- Share GTK bookmarks (`$XDG_CONFIG_HOME/gtk-3.0/bookmarks`) live with Nautilus and other GTK file choosers.
+- Mount and browse `sftp://` and `smb://` servers via GVfs (`ssh://` normalizes to `sftp://`) with `gtk::MountOperation` prompts.
+
+## Install
+
+System dependencies:
+
+- `gtk4` (tested with 4.24)
+- `libadwaita` (tested with 1.10)
+- `gvfs` with `sftp` and `smb` backends for the Network page
+- Rust toolchain (`rustc` / `cargo` 1.85+ for edition 2024)
 
 ```sh
+git clone https://github.com/noir-desktop/noir-files.git
+cd noir-files
 cargo run
 ```
 
-## System dependencies
+## Usage
 
-`gtk4`, `libadwaita`, `gvfs` with the `sftp` and `smb` backends for the
-Network page (`sftp://` and `smb://` servers mount through GVfs).
+| Shortcut / Control | Action |
+|---|---|
+| `Enter` / Double click | Open folder or launch file with default app |
+| `Backspace` | Go to parent folder (when list or grid is focused) |
+| `Ctrl+F` / `Escape` | Focus filter / clear filter and return focus to list |
+| `Ctrl+Shift+N` | Create a new folder |
+| `F2` / `Delete` | Rename / move selected item to Trash |
+| `Ctrl+D` | Bookmark the current folder |
+| `Menu` / `Shift+F10` / Right click | Open context menu |
 
-## Icons
+## Development
 
-Files and folders render the Paper's Lucide outlines (`assets/icons/`,
-copies of the `noir-ui` set plus a code-file glyph drawn in the same
-construction): gray (`#A1A1AA`) normally, amber (`#F5A623`) when selected.
-Grid cells use 48 px, list rows 16 px.
+```sh
+cargo test
+cargo clippy -- -D warnings
+cargo fmt --check
+```
 
-## Bookmarks
+## Security
 
-The sidebar reads and writes the standard GTK bookmarks file at
-`$XDG_CONFIG_HOME/gtk-3.0/bookmarks` (usually `~/.config/gtk-3.0/bookmarks`),
-the same file other GTK file choosers use. Unknown lines are preserved.
+- **Local filesystem:** reads and mutates files only through GIO (`gio::File`, `copy_future`, `move_future`, `trash_future`); filenames are rendered as plain text and never passed to a shell.
+- **Configuration files:** reads and atomically writes `$XDG_CONFIG_HOME/gtk-3.0/bookmarks` (preserving unknown lines) and `$XDG_CONFIG_HOME/noir-files/view`.
+- **Network mounts:** connects only to `sftp://` and `smb://` URIs explicitly entered or bookmarked by the user via GVfs; passwords and host trust are handled exclusively by `gtk::MountOperation` and are never stored or logged by `noir-files`.
 
-## Stack
+## Contributing
 
-Rust + GTK4 + libadwaita (`gtk4`, `libadwaita`, `gio`, `glib` from gtk-rs).
-GIO handles trash, MIME types, opening files and directory monitoring, so the
-POC needs no file-management crates. The app reads the disk for real; there
-is no mock data.
+Issues and pull requests are welcome at [noir-desktop/noir-files](https://github.com/noir-desktop/noir-files).
 
-## Out of scope
+## License
 
-No tabs, split views, search inside files, previews, archive handling,
-clipboard history, file search, plugin API, trash restore, permanent
-deletion UI beyond trashing, or rename validation beyond non-empty names.
-The Network page mounts servers read-write through GVfs but has no
-saved-password management beyond the one-shot dialog.
-
-This POC is throwaway: it proves the stack and the Paper screens and stays
-outside the noir-desktop roadmap.
+MIT
