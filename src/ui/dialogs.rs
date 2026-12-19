@@ -45,10 +45,11 @@ fn existing_names(existing: &[String]) -> Vec<&str> {
     existing.iter().map(String::as_str).collect()
 }
 
-/// Destructive Trash confirmation. Resolves true on confirm.
-pub async fn confirm_trash(parent: &adw::ApplicationWindow, name: &str) -> bool {
+/// Destructive Trash confirmation. `label` is `"name"` for one item
+/// or `N items` for several. Resolves true on confirm.
+pub async fn confirm_trash(parent: &adw::ApplicationWindow, label: &str) -> bool {
     let dialog = adw::AlertDialog::new(
-        Some(&format!("Move \"{name}\" to Trash?")),
+        Some(&format!("Move {label} to Trash?")),
         Some("You can restore it from the Trash."),
     );
     dialog.add_response("cancel", "Cancel");

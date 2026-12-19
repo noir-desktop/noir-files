@@ -1712,27 +1712,52 @@ fn copy_recursive(
     })
 }
 
-/// Move the selected item to the Trash after confirmation.
+/// Move every selected item to the Trash after one confirmation.
+/// A failure on one item never stops the rest; the toast counts.
 fn trash_flow(ctx: &NavContext, window: &adw::ApplicationWindow) {
-    let Some((_, entry)) = writable_target(ctx) else {
+    let entries = selected_entries(&ctx.store, &ctx.selection);
+    if entries.is_empty() {
+        return;
+    }
+    let current = ctx.state.borrow().current();
+    let Some(current) = current else {
         return;
     };
+    if !allows_ops(&current) {
+        return;
+    }
     let ctx = ctx.clone();
     let window = window.clone();
     glib::spawn_future_local(async move {
-        if !dialogs::confirm_trash(&window, &entry.name).await {
+        let label = crate::selection::trash_label(&entries);
+        if !dialogs::confirm_trash(&window, &label).await {
             return;
         }
-        let file = gio::File::for_uri(&entry.uri);
-        match file.trash_future(glib::Priority::DEFAULT).await {
-            Ok(()) => {
-                ctx.toasts.add_toast(adw::Toast::new("Moved to Trash"));
-                reload_selecting(&ctx, None);
+        let total = entries.len();
+        let mut done = 0;
+        let mut last_err: Option<glib::Error> = None;
+        for entry in &entries {
+            let file = gio::File::for_uri(&entry.uri);
+            match file.trash_future(glib::Priority::DEFAULT).await {
+                Ok(()) => done += 1,
+                Err(err) => last_err = Some(err),
             }
-            Err(err) => ctx
-                .toasts
-                .add_toast(adw::Toast::new(&op_error("Cannot move to Trash", &err))),
         }
+        if total == 1 {
+            if done == 1 {
+                ctx.toasts.add_toast(adw::Toast::new("Moved to Trash"));
+            } else if let Some(err) = last_err {
+                ctx.toasts
+                    .add_toast(adw::Toast::new(&op_error("Cannot move to Trash", &err)));
+            }
+        } else if done == total {
+            let text = format!("{done} items moved to Trash");
+            ctx.toasts.add_toast(adw::Toast::new(&text));
+        } else {
+            let text = format!("{done} of {total} items moved to Trash");
+            ctx.toasts.add_toast(adw::Toast::new(&text));
+        }
+        reload_selecting(&ctx, None);
     });
 }
 

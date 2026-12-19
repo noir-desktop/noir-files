@@ -32,7 +32,15 @@ pub fn summary(entries: &[Entry]) -> (String, String) {
     }
 }
 
-/// Trash label and invert helpers land with their tasks (3 and select-all).
+/// Label for the Trash confirmation: `"name"` for one item,
+/// `N items` for several.
+pub fn trash_label(entries: &[Entry]) -> String {
+    match entries {
+        [] => "0 items".to_string(),
+        [only] => format!("\"{}\"", only.name),
+        many => format!("{} items", many.len()),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -66,6 +74,22 @@ mod tests {
         assert_eq!(
             summary(&entries),
             ("\"docs\" selected".to_string(), "(3 items)".to_string())
+        );
+    }
+
+    #[test]
+    fn trash_label_quotes_one_name_and_counts_several() {
+        assert_eq!(
+            trash_label(&[Entry::file("README.md", 10, 0)]),
+            "\"README.md\""
+        );
+        assert_eq!(
+            trash_label(&[
+                Entry::file("a", 1, 0),
+                Entry::file("b", 1, 0),
+                Entry::file("c", 1, 0),
+            ]),
+            "3 items"
         );
     }
 
