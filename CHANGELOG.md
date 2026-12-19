@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/noir-desktop/noir-files/compare/v0.1.0...v0.2.0) (2026-12-19)
+
+
+### Features
+
+* **ui:** sort by header click and resizable columns with a name minimum ([013e4a2](https://github.com/noir-desktop/noir-files/commit/013e4a26598054536431eca6a4f904807b87f064))
+
 ## 0.1.0 (2026-12-19)
 
 
