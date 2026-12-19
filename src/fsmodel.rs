@@ -113,8 +113,6 @@ pub fn sort_entries(entries: &mut [Entry]) {
 }
 
 /// Entries whose name contains `query`, ignoring case, keeping order.
-/// Wired to the filter field in Task 3.
-#[allow(dead_code)]
 pub fn filter_entries<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
     if query.is_empty() {
         return entries.iter().collect();

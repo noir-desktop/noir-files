@@ -76,6 +76,27 @@ window {
   color: @noir-muted;
 }
 
+.selection-pill {
+  background-color: @noir_raised;
+  border: 1px solid @noir_border;
+  border-radius: 8px;
+  padding: 0 12px;
+  min-height: 28px;
+}
+
+.pill-text {
+  font-size: 13px;
+  color: @noir_text;
+}
+
+.pill-detail {
+  color: @noir_accent;
+}
+
+.dim {
+  color: @noir_muted;
+}
+
 .pathbar {
   background-color: @noir_base;
   border: 1px solid @noir_border;

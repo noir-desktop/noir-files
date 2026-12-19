@@ -57,6 +57,16 @@ impl Location {
 struct State {
     history: History<Location>,
     entries: Vec<Entry>,
+    /// Live filter text; `visible_entries` applies it.
+    filter: String,
+}
+
+/// Entries matching the current filter, keeping sort order.
+fn visible_entries(state: &State) -> Vec<Entry> {
+    fsmodel::filter_entries(&state.entries, &state.filter)
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 impl State {
@@ -96,6 +106,7 @@ pub fn build(app: &adw::Application) {
     let state = Rc::new(RefCell::new(State {
         history: History::new(),
         entries: Vec::new(),
+        filter: String::new(),
     }));
 
     let store = gio::ListStore::new::<BoxedAnyObject>();
@@ -118,6 +129,36 @@ pub fn build(app: &adw::Application) {
     stack.add_named(&scrolled, Some("browse"));
     stack.add_named(&network_placeholder, Some("network"));
 
+    // Floating selection pill, bottom right of the list.
+    let pill_text = gtk::Label::new(None);
+    pill_text.add_css_class("pill-text");
+    let pill_detail = gtk::Label::new(None);
+    pill_detail.add_css_class("mono");
+    pill_detail.add_css_class("pill-detail");
+    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    pill.add_css_class("selection-pill");
+    pill.set_halign(gtk::Align::End);
+    pill.set_valign(gtk::Align::End);
+    pill.set_margin_end(16);
+    pill.set_margin_bottom(12);
+    pill.append(&pill_text);
+    pill.append(&pill_detail);
+    pill.set_visible(false);
+
+    // Empty-filter state, centered over the list.
+    let empty = gtk::Label::new(Some("No matches"));
+    empty.add_css_class("dim");
+    empty.set_halign(gtk::Align::Center);
+    empty.set_valign(gtk::Align::Center);
+    empty.set_visible(false);
+
+    let overlay = gtk::Overlay::new();
+    overlay.set_vexpand(true);
+    overlay.set_hexpand(true);
+    overlay.set_child(Some(&stack));
+    overlay.add_overlay(&pill);
+    overlay.add_overlay(&empty);
+
     let back = gtk::Button::from_icon_name("go-previous-symbolic");
     back.set_tooltip_text(Some("Back"));
     back.set_sensitive(false);
@@ -136,18 +177,42 @@ pub fn build(app: &adw::Application) {
     new_folder.set_tooltip_text(Some("New folder (Task 5)"));
     new_folder.set_sensitive(false);
 
+    // Live filter: sits between the path bar and New folder.
+    let filter = gtk::SearchEntry::new();
+    filter.set_placeholder_text(Some("Filter"));
+    filter.set_size_request(184, -1);
+    filter.set_tooltip_text(Some("Filter (Ctrl+F)"));
+    {
+        let state = Rc::clone(&state);
+        let store = store.clone();
+        let empty = empty.clone();
+        filter.connect_search_changed(move |entry| {
+            state.borrow_mut().filter = entry.text().to_string();
+            let visible = {
+                let state = state.borrow();
+                visible_entries(&state)
+            };
+            store.remove_all();
+            for item in &visible {
+                store.append(&BoxedAnyObject::new(item.clone()));
+            }
+            empty.set_visible(visible.is_empty());
+        });
+    }
+
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     header.add_css_class("main-header");
     header.set_size_request(-1, 48);
     header.append(&back);
     header.append(&forward);
     header.append(&pathbar.widget);
+    header.append(&filter);
     header.append(&new_folder);
 
     let main_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
     main_pane.set_hexpand(true);
     main_pane.append(&header);
-    main_pane.append(&stack);
+    main_pane.append(&overlay);
 
     // Sidebar handle shared with the navigate callback for highlighting.
     let sidebar_cell: Rc<RefCell<Option<Sidebar>>> = Rc::new(RefCell::new(None));
@@ -157,11 +222,17 @@ pub fn build(app: &adw::Application) {
     let context = || NavContext {
         state: Rc::clone(&state),
         store: store.clone(),
+        selection: selection.clone(),
         toasts: toasts.clone(),
         pathbar: pathbar.clone(),
         stack: stack.clone(),
         back: back.clone(),
         forward: forward.clone(),
+        filter: filter.clone(),
+        pill: pill.clone(),
+        pill_text: pill_text.clone(),
+        pill_detail: pill_detail.clone(),
+        empty: empty.clone(),
         sidebar_cell: Rc::clone(&sidebar_cell),
     };
     let navigate: Rc<dyn Fn(Location)> = Rc::new({
@@ -192,6 +263,48 @@ pub fn build(app: &adw::Application) {
                 go(current);
             }
         });
+    }
+
+    // Selection pill follows the selected row.
+    {
+        let ctx = context();
+        selection.connect_selected_notify(move |_| {
+            sync_pill(&ctx);
+        });
+    }
+
+    // Ctrl+F focuses the filter; Escape clears it and refocuses the list.
+    {
+        let filter = filter.clone();
+        let focus_filter = gio::SimpleAction::new("focus-filter", None);
+        focus_filter.connect_activate(move |_, _| {
+            filter.grab_focus();
+        });
+        window.add_action(&focus_filter);
+        let controller = gtk::ShortcutController::new();
+        controller.set_scope(gtk::ShortcutScope::Global);
+        controller.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("<Control>f"),
+            Some(gtk::NamedAction::new("win.focus-filter")),
+        ));
+        window.add_controller(controller);
+    }
+    {
+        let entry = filter.clone();
+        let list = list.clone();
+        let clear_filter = gio::SimpleAction::new("clear-filter", None);
+        clear_filter.connect_activate(move |_, _| {
+            entry.set_text("");
+            list.grab_focus();
+        });
+        window.add_action(&clear_filter);
+        let controller = gtk::ShortcutController::new();
+        controller.set_scope(gtk::ShortcutScope::Local);
+        controller.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("Escape"),
+            Some(gtk::NamedAction::new("win.clear-filter")),
+        ));
+        filter.add_controller(controller);
     }
 
     // Backspace climbs to the parent folder.
@@ -266,12 +379,51 @@ pub fn build(app: &adw::Application) {
 struct NavContext {
     state: Rc<RefCell<State>>,
     store: gio::ListStore,
+    selection: gtk::SingleSelection,
     toasts: adw::ToastOverlay,
     pathbar: PathBar,
     stack: gtk::Stack,
     back: gtk::Button,
     forward: gtk::Button,
+    filter: gtk::SearchEntry,
+    pill: gtk::Box,
+    pill_text: gtk::Label,
+    pill_detail: gtk::Label,
+    empty: gtk::Label,
     sidebar_cell: Rc<RefCell<Option<Sidebar>>>,
+}
+
+/// Repopulate the store from the filtered entries and toggle the
+/// empty state. Selection is cleared by the caller on navigation.
+fn refill_visible(ctx: &NavContext) {
+    let visible = {
+        let state = ctx.state.borrow();
+        visible_entries(&state)
+    };
+    ctx.store.remove_all();
+    for entry in &visible {
+        ctx.store.append(&BoxedAnyObject::new(entry.clone()));
+    }
+    ctx.empty.set_visible(visible.is_empty());
+}
+
+/// Show or hide the floating selection pill for the selected row.
+fn sync_pill(ctx: &NavContext) {
+    let selected = ctx
+        .selection
+        .selected_item()
+        .and_downcast::<BoxedAnyObject>()
+        .map(|obj| obj.borrow::<Entry>().clone());
+    match selected {
+        Some(entry) => {
+            ctx.pill_text
+                .set_text(&format!("\"{}\" selected", entry.name));
+            ctx.pill_detail
+                .set_text(&format!("({})", entry.display_size()));
+            ctx.pill.set_visible(true);
+        }
+        None => ctx.pill.set_visible(false),
+    }
 }
 
 fn place_location(place: &Place) -> Location {
@@ -305,6 +457,11 @@ fn open_file(toasts: &adw::ToastOverlay, entry: &Entry) {
 /// Single entry point for every folder change. `record` pushes history;
 /// Back/Forward pass false to move inside it instead.
 fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
+    // Every navigation clears the filter and the selection.
+    ctx.filter.set_text("");
+    ctx.state.borrow_mut().filter.clear();
+    ctx.selection.set_selected(gtk::INVALID_LIST_POSITION);
+    ctx.pill.set_visible(false);
     if record {
         ctx.state.borrow_mut().history.push(location.clone());
     }
@@ -336,22 +493,19 @@ fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
     };
     ctx.stack.set_visible_child_name("browse");
 
-    let NavContext {
-        state,
-        store,
-        toasts,
-        ..
-    } = ctx.clone();
+    let ctx = ctx.clone();
     glib::spawn_future_local(async move {
         match read_dir(&file).await {
             Ok(entries) => {
-                state.borrow_mut().entries = entries.clone();
-                refill(&store, &entries);
+                ctx.state.borrow_mut().entries = entries;
+                refill_visible(&ctx);
             }
             Err(_) => {
-                state.borrow_mut().entries.clear();
-                store.remove_all();
-                toasts.add_toast(adw::Toast::new("Cannot read this folder"));
+                ctx.state.borrow_mut().entries.clear();
+                ctx.store.remove_all();
+                ctx.empty.set_visible(false);
+                ctx.toasts
+                    .add_toast(adw::Toast::new("Cannot read this folder"));
             }
         }
     });
@@ -361,13 +515,6 @@ fn copy_text(toasts: &adw::ToastOverlay, text: &str) {
     if let Some(display) = gtk::gdk::Display::default() {
         display.clipboard().set_text(text);
         toasts.add_toast(adw::Toast::new("Path copied"));
-    }
-}
-
-fn refill(store: &gio::ListStore, entries: &[Entry]) {
-    store.remove_all();
-    for entry in entries {
-        store.append(&BoxedAnyObject::new(entry.clone()));
     }
 }
 
