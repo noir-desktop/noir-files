@@ -672,6 +672,40 @@ pub fn build(app: &adw::Application) {
         }
     }
 
+    // Ctrl+A selects the visible entries and Ctrl+Shift+A clears them.
+    // The shortcuts live on the file views so Ctrl+A inside the filter
+    // entry keeps selecting the entry text instead of the file list.
+    {
+        let all_ctx = context();
+        let select_all = gio::SimpleAction::new("select-all", None);
+        select_all.connect_activate(move |_, _| {
+            select_all_visible(&all_ctx);
+        });
+        window.add_action(&select_all);
+        let none_ctx = context();
+        let select_none = gio::SimpleAction::new("select-none", None);
+        select_none.connect_activate(move |_, _| {
+            none_ctx.selection.unselect_all();
+        });
+        window.add_action(&select_none);
+        for view in [
+            list.upcast_ref::<gtk::Widget>(),
+            grid.upcast_ref::<gtk::Widget>(),
+        ] {
+            let controller = gtk::ShortcutController::new();
+            controller.set_scope(gtk::ShortcutScope::Local);
+            controller.add_shortcut(gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string("<Control>a"),
+                Some(gtk::NamedAction::new("win.select-all")),
+            ));
+            controller.add_shortcut(gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string("<Control><Shift>a"),
+                Some(gtk::NamedAction::new("win.select-none")),
+            ));
+            view.add_controller(controller);
+        }
+    }
+
     // Sidebar: places navigate, missing bookmarks warn, About toasts.
     let sidebar = {
         let navigate = Rc::clone(&navigate);
@@ -1171,6 +1205,20 @@ fn selected_entry(store: &gio::ListStore, position: u32) -> Option<Entry> {
         .item(position)
         .and_downcast::<BoxedAnyObject>()
         .map(|obj| obj.borrow::<Entry>().clone())
+}
+
+/// Select every entry in the store. The store holds only the entries
+/// that pass the current filter, so hidden entries stay unselected.
+/// Nowhere to select (Network page, no location) does nothing.
+fn select_all_visible(ctx: &NavContext) {
+    let current = ctx.state.borrow().current();
+    let Some(current) = current else {
+        return;
+    };
+    if current.file().is_none() {
+        return;
+    }
+    ctx.selection.select_all();
 }
 
 /// Every selected entry in store order.
