@@ -337,9 +337,9 @@ pub fn build(app: &adw::Application) {
 
     // The search button is a toggle: a lupa opens the filter, an X closes it.
     {
-        let title_stack = title_stack.clone();
+        let click_stack = title_stack.clone();
         search_button.connect_clicked(move |button| {
-            let searching = title_stack.visible_child_name().as_deref() == Some("search");
+            let searching = click_stack.visible_child_name().as_deref() == Some("search");
             let action = if searching {
                 "win.clear-filter"
             } else {
