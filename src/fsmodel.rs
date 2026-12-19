@@ -108,6 +108,53 @@ pub fn sort_entries(entries: &mut [Entry]) {
     });
 }
 
+/// Column a listing can be ordered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Size,
+    Modified,
+}
+
+/// Active ordering: a column and a direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sort {
+    pub key: SortKey,
+    pub descending: bool,
+}
+
+impl Default for Sort {
+    fn default() -> Self {
+        Self {
+            key: SortKey::Name,
+            descending: false,
+        }
+    }
+}
+
+/// Order by `sort`. Folders always stay before files; the direction only
+/// flips the order inside each group. Ties fall back to the name.
+pub fn sort_entries_by(entries: &mut [Entry], sort: Sort) {
+    entries.sort_by(|a, b| {
+        let by_key = match sort.key {
+            SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortKey::Size if a.is_dir => a.child_count.cmp(&b.child_count),
+            SortKey::Size => a.size_bytes.cmp(&b.size_bytes),
+            SortKey::Modified => a.modified.cmp(&b.modified),
+        };
+        let by_key = if sort.descending {
+            by_key.reverse()
+        } else {
+            by_key
+        };
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then(by_key)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
 /// Entries whose name contains `query`, ignoring case, keeping order.
 pub fn filter_entries<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
     if query.is_empty() {
@@ -245,6 +292,72 @@ mod tests {
         sort_entries(&mut entries);
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["alpha", "Beta", "Apple.txt", "zebra.txt"]);
+    }
+
+    fn names_sorted(mut entries: Vec<Entry>, sort: Sort) -> Vec<String> {
+        sort_entries_by(&mut entries, sort);
+        entries.into_iter().map(|e| e.name).collect()
+    }
+
+    #[test]
+    fn sort_by_name_descending_keeps_folders_first() {
+        let entries = vec![
+            Entry::file("a.txt", 1, NOW),
+            Entry::dir("alpha", 1, NOW),
+            Entry::file("z.txt", 1, NOW),
+            Entry::dir("zeta", 1, NOW),
+        ];
+        let sort = Sort {
+            key: SortKey::Name,
+            descending: true,
+        };
+        assert_eq!(
+            names_sorted(entries, sort),
+            ["zeta", "alpha", "z.txt", "a.txt"]
+        );
+    }
+
+    #[test]
+    fn sort_by_modified_orders_by_time_with_name_tiebreak() {
+        let entries = vec![
+            Entry::file("old.txt", 1, NOW - 100),
+            Entry::file("b-new.txt", 1, NOW),
+            Entry::file("a-new.txt", 1, NOW),
+        ];
+        let asc = Sort {
+            key: SortKey::Modified,
+            descending: false,
+        };
+        let desc = Sort {
+            key: SortKey::Modified,
+            descending: true,
+        };
+        assert_eq!(
+            names_sorted(entries.clone(), asc),
+            ["old.txt", "a-new.txt", "b-new.txt"]
+        );
+        assert_eq!(
+            names_sorted(entries, desc),
+            ["a-new.txt", "b-new.txt", "old.txt"]
+        );
+    }
+
+    #[test]
+    fn sort_by_size_uses_item_count_for_folders() {
+        let entries = vec![
+            Entry::file("big.bin", 900, NOW),
+            Entry::dir("many", 9, NOW),
+            Entry::file("small.bin", 2, NOW),
+            Entry::dir("few", 1, NOW),
+        ];
+        let sort = Sort {
+            key: SortKey::Size,
+            descending: false,
+        };
+        assert_eq!(
+            names_sorted(entries, sort),
+            ["few", "many", "small.bin", "big.bin"]
+        );
     }
 
     #[test]

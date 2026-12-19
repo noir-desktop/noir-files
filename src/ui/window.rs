@@ -72,6 +72,8 @@ struct State {
     /// Live filter text; `visible_entries` applies it.
     filter: String,
     view: crate::view::View,
+    /// Column and direction chosen by clicking a column header.
+    sort: fsmodel::Sort,
 }
 
 impl State {
@@ -85,10 +87,12 @@ impl State {
 
 /// Entries matching the current filter, keeping sort order.
 fn visible_entries(state: &State) -> Vec<Entry> {
-    fsmodel::filter_entries(&state.entries, &state.filter)
+    let mut visible: Vec<Entry> = fsmodel::filter_entries(&state.entries, &state.filter)
         .into_iter()
         .cloned()
-        .collect()
+        .collect();
+    fsmodel::sort_entries_by(&mut visible, state.sort);
+    visible
 }
 
 impl State {
@@ -130,6 +134,7 @@ pub fn build(app: &adw::Application) {
         entries: Vec::new(),
         filter: String::new(),
         view: crate::view::load_view(),
+        sort: fsmodel::Sort::default(),
     }));
 
     let store = gio::ListStore::new::<BoxedAnyObject>();
@@ -436,6 +441,24 @@ pub fn build(app: &adw::Application) {
         debounce: Rc::clone(&debounce),
         sidebar_cell: Rc::clone(&sidebar_cell),
     };
+    // Header clicks: the column sorter only reports the choice; the
+    // store is re-sorted from `State::sort` (the model has no sort layer).
+    if let Some(sorter) = list.sorter().and_downcast::<gtk::ColumnViewSorter>() {
+        let ctx = context();
+        sorter.connect_changed(move |sorter, _| {
+            let Some(column) = sorter.primary_sort_column() else {
+                return;
+            };
+            let key = match column.id().as_deref() {
+                Some("size") => fsmodel::SortKey::Size,
+                Some("modified") => fsmodel::SortKey::Modified,
+                _ => fsmodel::SortKey::Name,
+            };
+            let descending = sorter.primary_sort_order() == gtk::SortType::Descending;
+            ctx.state.borrow_mut().sort = fsmodel::Sort { key, descending };
+            refill_visible(&ctx);
+        });
+    }
     // Mount-aware opener: remotes mount first (idempotent when the
     // volume is already there), everything else navigates directly.
     let open: Rc<dyn Fn(Location, bool)> = {
@@ -1623,6 +1646,7 @@ fn build_column_view(
     name_factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("list item");
         let cell = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        cell.set_size_request(NAME_COLUMN_MIN_WIDTH, -1);
         cell.add_css_class("file-cell");
         cell.add_css_class("name-cell");
         let icon = gtk::Image::new();
@@ -1687,21 +1711,41 @@ fn build_column_view(
             item.is_selected(),
         );
     });
-    let name_column = gtk::ColumnViewColumn::new(Some("Name ▾"), Some(name_factory));
+    let name_column = gtk::ColumnViewColumn::new(Some("Name"), Some(name_factory));
+    name_column.set_id(Some("name"));
     name_column.set_expand(true);
+    name_column.set_resizable(true);
+    name_column.set_sorter(Some(&header_sorter()));
     view.append_column(&name_column);
 
     let size_factory = text_factory(CellKind::Size, selection, menu_state);
     let size_column = gtk::ColumnViewColumn::new(Some("Size"), Some(size_factory));
+    size_column.set_id(Some("size"));
     size_column.set_fixed_width(88);
+    size_column.set_resizable(true);
+    size_column.set_sorter(Some(&header_sorter()));
     view.append_column(&size_column);
 
     let date_factory = text_factory(CellKind::Modified, selection, menu_state);
     let date_column = gtk::ColumnViewColumn::new(Some("Modified"), Some(date_factory));
+    date_column.set_id(Some("modified"));
     date_column.set_fixed_width(168);
+    date_column.set_resizable(true);
+    date_column.set_sorter(Some(&header_sorter()));
     view.append_column(&date_column);
 
+    // Name ascending is the starting order shown by the header arrow.
+    view.sort_by_column(Some(&name_column), gtk::SortType::Ascending);
     view
+}
+
+/// Smallest width of the Name column, so a drag never hides file names.
+const NAME_COLUMN_MIN_WIDTH: i32 = 240;
+
+/// Placeholder sorter: it makes the header clickable and draws the arrow.
+/// The rows are ordered in `visible_entries`, not by GTK.
+fn header_sorter() -> gtk::CustomSorter {
+    gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
