@@ -274,11 +274,13 @@ pub fn build(app: &adw::Application) {
     new_folder.set_tooltip_text(Some("New folder"));
     new_folder.set_sensitive(false);
 
-    // Live filter: sits between the path bar and New folder.
+    // Live filter: replaces the path bar in the header while searching
+    // (Ctrl+F), like Nautilus. It is hidden otherwise.
     let filter = gtk::SearchEntry::new();
     filter.add_css_class("header-filter");
-    filter.set_placeholder_text(Some("Filter"));
-    filter.set_size_request(184, 28);
+    filter.set_placeholder_text(Some("Filter current folder"));
+    filter.set_hexpand(true);
+    filter.set_size_request(-1, 28);
     filter.set_valign(gtk::Align::Center);
     filter.set_tooltip_text(Some("Filter (Ctrl+F)"));
     {
@@ -296,6 +298,35 @@ pub fn build(app: &adw::Application) {
                 store.append(&BoxedAnyObject::new(item.clone()));
             }
             empty.set_visible(visible.is_empty());
+        });
+    }
+
+    let title_stack = gtk::Stack::new();
+    title_stack.set_hexpand(true);
+    title_stack.set_valign(gtk::Align::Center);
+    title_stack.add_named(&pathbar.widget, Some("path"));
+    title_stack.add_named(&filter, Some("search"));
+    title_stack.set_visible_child_name("path");
+    // Back to the path bar once the filter is empty and has lost focus.
+    let filter_focus = gtk::EventControllerFocus::new();
+    {
+        let title_stack = title_stack.clone();
+        let filter = filter.clone();
+        filter_focus.connect_leave(move |_| {
+            if filter.text().is_empty() {
+                title_stack.set_visible_child_name("path");
+            }
+        });
+    }
+    filter.add_controller(filter_focus.clone());
+    {
+        let title_stack = title_stack.clone();
+        let filter_focus = filter_focus.clone();
+        filter.connect_search_changed(move |entry| {
+            // A navigation clears the text while the entry has no focus.
+            if entry.text().is_empty() && !filter_focus.contains_focus() {
+                title_stack.set_visible_child_name("path");
+            }
         });
     }
 
@@ -325,8 +356,7 @@ pub fn build(app: &adw::Application) {
     header.append(&sidebar_toggle);
     header.append(&back);
     header.append(&forward);
-    header.append(&pathbar.widget);
-    header.append(&filter);
+    header.append(&title_stack);
     header.append(&new_folder);
     header.append(&view_switch);
 
@@ -529,8 +559,10 @@ pub fn build(app: &adw::Application) {
     // Ctrl+F focuses the filter; Escape clears it and refocuses the list.
     {
         let filter = filter.clone();
+        let title_stack = title_stack.clone();
         let focus_filter = gio::SimpleAction::new("focus-filter", None);
         focus_filter.connect_activate(move |_, _| {
+            title_stack.set_visible_child_name("search");
             filter.grab_focus();
         });
         window.add_action(&focus_filter);
@@ -555,9 +587,11 @@ pub fn build(app: &adw::Application) {
     {
         let entry = filter.clone();
         let list = list.clone();
+        let title_stack = title_stack.clone();
         let clear_filter = gio::SimpleAction::new("clear-filter", None);
         clear_filter.connect_activate(move |_, _| {
             entry.set_text("");
+            title_stack.set_visible_child_name("path");
             list.grab_focus();
         });
         window.add_action(&clear_filter);
