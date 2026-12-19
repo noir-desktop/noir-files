@@ -4,6 +4,7 @@ mod fsmodel;
 mod history;
 mod places;
 mod ui;
+mod view;
 
 use gio::prelude::*;
 

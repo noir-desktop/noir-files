@@ -12,6 +12,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use super::STYLE;
+use super::cells::{display_name, set_cell_icon, sync_selected};
 use super::pathbar::PathBar;
 use super::sidebar::{Place, Sidebar};
 use crate::fsmodel::{self, Entry};
@@ -59,6 +60,16 @@ struct State {
     entries: Vec<Entry>,
     /// Live filter text; `visible_entries` applies it.
     filter: String,
+    view: crate::view::View,
+}
+
+impl State {
+    fn files_page(&self) -> &str {
+        match self.view {
+            crate::view::View::List => "list",
+            crate::view::View::Grid => "grid",
+        }
+    }
 }
 
 /// Entries matching the current filter, keeping sort order.
@@ -107,6 +118,7 @@ pub fn build(app: &adw::Application) {
         history: History::new(),
         entries: Vec::new(),
         filter: String::new(),
+        view: crate::view::load_view(),
     }));
 
     let store = gio::ListStore::new::<BoxedAnyObject>();
@@ -123,10 +135,17 @@ pub fn build(app: &adw::Application) {
     let network_placeholder = gtk::Label::new(Some("Network arrives in Task 7"));
     network_placeholder.set_vexpand(true);
 
+    let grid = super::grid::build_grid(&selection);
+    let grid_scrolled = gtk::ScrolledWindow::new();
+    grid_scrolled.set_child(Some(&grid));
+    grid_scrolled.set_vexpand(true);
+    grid_scrolled.set_hexpand(true);
+
     let stack = gtk::Stack::new();
     stack.set_vexpand(true);
     stack.set_hexpand(true);
-    stack.add_named(&scrolled, Some("browse"));
+    stack.add_named(&scrolled, Some("list"));
+    stack.add_named(&grid_scrolled, Some("grid"));
     stack.add_named(&network_placeholder, Some("network"));
 
     // Floating selection pill, bottom right of the list.
@@ -200,6 +219,22 @@ pub fn build(app: &adw::Application) {
         });
     }
 
+    // View switch: list and grid toggles right of New folder.
+    let view_switch = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    view_switch.add_css_class("view-switch");
+    let list_button = gtk::ToggleButton::new();
+    list_button.set_icon_name("view-list-symbolic");
+    list_button.set_tooltip_text(Some("List view"));
+    let grid_button = gtk::ToggleButton::new();
+    grid_button.set_icon_name("view-grid-symbolic");
+    grid_button.set_tooltip_text(Some("Grid view"));
+    view_switch.append(&list_button);
+    view_switch.append(&grid_button);
+    match state.borrow().view {
+        crate::view::View::List => list_button.set_active(true),
+        crate::view::View::Grid => grid_button.set_active(true),
+    }
+
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     header.add_css_class("main-header");
     header.set_size_request(-1, 48);
@@ -208,6 +243,48 @@ pub fn build(app: &adw::Application) {
     header.append(&pathbar.widget);
     header.append(&filter);
     header.append(&new_folder);
+    header.append(&view_switch);
+
+    // Toggling one view button unchecks the other; the active view
+    // persists and swaps the files page without reloading.
+    {
+        let state = Rc::clone(&state);
+        let stack = stack.clone();
+        let grid_button = grid_button.clone();
+        list_button.connect_toggled(move |button| {
+            if !button.is_active() {
+                if !grid_button.is_active() {
+                    button.set_active(true);
+                }
+                return;
+            }
+            grid_button.set_active(false);
+            state.borrow_mut().view = crate::view::View::List;
+            crate::view::save_view(crate::view::View::List);
+            if stack.visible_child_name().as_deref() != Some("network") {
+                stack.set_visible_child_name("list");
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let stack = stack.clone();
+        let list_button = list_button.clone();
+        grid_button.connect_toggled(move |button| {
+            if !button.is_active() {
+                if !list_button.is_active() {
+                    button.set_active(true);
+                }
+                return;
+            }
+            list_button.set_active(false);
+            state.borrow_mut().view = crate::view::View::Grid;
+            crate::view::save_view(crate::view::View::Grid);
+            if stack.visible_child_name().as_deref() != Some("network") {
+                stack.set_visible_child_name("grid");
+            }
+        });
+    }
 
     let main_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
     main_pane.set_hexpand(true);
@@ -350,28 +427,57 @@ pub fn build(app: &adw::Application) {
     split.set_content(Some(&main_pane));
 
     // Open folders on double-click or Enter; files open in the default app.
+    // Both views share the model, the filter and the selection.
     {
-        let state = Rc::clone(&state);
-        let navigate = Rc::clone(&navigate);
-        let toasts = toasts.clone();
+        let ctx = ActivateContext {
+            state: Rc::clone(&state),
+            store: store.clone(),
+            navigate: Rc::clone(&navigate),
+            toasts: toasts.clone(),
+        };
         list.connect_activate(move |_, position| {
-            let entry = selected_entry(&state, &store, position);
-            match entry {
-                Some(entry) if entry.is_dir => {
-                    if let Some(path) = gio::File::for_uri(&entry.uri).path() {
-                        navigate(Location::Path(path));
-                    } else {
-                        toasts.add_toast(adw::Toast::new("Cannot open this file"));
-                    }
-                }
-                Some(entry) => open_file(&toasts, &entry),
-                None => {}
-            }
+            activate_position(&ctx, position);
+        });
+    }
+    {
+        let ctx = ActivateContext {
+            state: Rc::clone(&state),
+            store: store.clone(),
+            navigate: Rc::clone(&navigate),
+            toasts: toasts.clone(),
+        };
+        grid.connect_activate(move |_, position| {
+            activate_position(&ctx, position);
         });
     }
 
     navigate(Location::Path(crate::places::home_dir()));
     window.present();
+}
+
+/// Shared row activation for the list and the grid.
+#[derive(Clone)]
+struct ActivateContext {
+    state: Rc<RefCell<State>>,
+    store: gio::ListStore,
+    navigate: Rc<dyn Fn(Location)>,
+    toasts: adw::ToastOverlay,
+}
+
+fn activate_position(ctx: &ActivateContext, position: u32) {
+    let entry = selected_entry(&ctx.state, &ctx.store, position);
+    match entry {
+        Some(entry) if entry.is_dir => {
+            if let Some(path) = gio::File::for_uri(&entry.uri).path() {
+                (ctx.navigate)(Location::Path(path));
+            } else {
+                ctx.toasts
+                    .add_toast(adw::Toast::new("Cannot open this file"));
+            }
+        }
+        Some(entry) => open_file(&ctx.toasts, &entry),
+        None => {}
+    }
 }
 
 /// Everything `navigate_to` needs, cloned per callback.
@@ -491,7 +597,8 @@ fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
             return;
         }
     };
-    ctx.stack.set_visible_child_name("browse");
+    let page = ctx.state.borrow().files_page().to_string();
+    ctx.stack.set_visible_child_name(&page);
 
     let ctx = ctx.clone();
     glib::spawn_future_local(async move {
@@ -655,9 +762,16 @@ fn build_column_view(selection: &gtk::SingleSelection) -> gtk::ColumnView {
             .expect("entry object");
         let entry = entry.borrow::<Entry>();
         let cell = item.child().and_downcast::<gtk::Box>().expect("cell");
-        let (icon, label) = cell_children(&cell);
-        icon.set_icon_name(Some(&entry.icon_name));
-        label.set_text(&entry.name);
+        let icon = cell
+            .first_child()
+            .and_downcast::<gtk::Image>()
+            .expect("icon");
+        let label = cell
+            .last_child()
+            .and_downcast::<gtk::Label>()
+            .expect("label");
+        set_cell_icon(&icon, &entry);
+        label.set_text(display_name(&entry));
         sync_selected(&cell, &label, item.is_selected());
     });
     let name_column = gtk::ColumnViewColumn::new(Some("Name ▾"), Some(name_factory));
@@ -733,26 +847,4 @@ fn text_factory(kind: CellKind) -> gtk::SignalListItemFactory {
         sync_selected(&cell, &label, item.is_selected());
     });
     factory
-}
-
-fn cell_children(cell: &gtk::Box) -> (gtk::Image, gtk::Label) {
-    let icon = cell
-        .first_child()
-        .and_downcast::<gtk::Image>()
-        .expect("icon");
-    let label = cell
-        .last_child()
-        .and_downcast::<gtk::Label>()
-        .expect("label");
-    (icon, label)
-}
-
-fn sync_selected(cell: &gtk::Box, label: &gtk::Label, selected: bool) {
-    if selected {
-        cell.add_css_class("selected");
-        label.add_css_class("selected");
-    } else {
-        cell.remove_css_class("selected");
-        label.remove_css_class("selected");
-    }
 }

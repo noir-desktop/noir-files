@@ -97,6 +97,47 @@ window {
   color: @noir_muted;
 }
 
+.view-switch {
+  background-color: @noir_base;
+  border: 1px solid @noir_border;
+  border-radius: 6px;
+  padding: 2px;
+}
+
+.view-switch button {
+  border-radius: 4px;
+  color: @noir_muted;
+  min-width: 24px;
+  min-height: 22px;
+}
+
+.view-switch button:checked {
+  background-color: @noir_selected;
+  color: @noir_accent;
+}
+
+.grid-cell {
+  min-width: 96px;
+  padding: 10px 4px 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+}
+
+.grid-cell.selected {
+  background-color: @noir_selected;
+  border-color: @noir_accent;
+}
+
+.grid-label {
+  font-size: 13px;
+  color: @noir_text;
+}
+
+.grid-cell.selected .grid-label {
+  color: @noir_accent;
+  font-weight: 500;
+}
+
 .pathbar {
   background-color: @noir_base;
   border: 1px solid @noir_border;
