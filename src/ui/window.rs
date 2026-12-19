@@ -267,12 +267,18 @@ pub fn build(app: &adw::Application) {
     pathbar.widget.set_valign(gtk::Align::Center);
     pathbar.widget.set_size_request(-1, 28);
 
-    let new_folder = gtk::Button::from_icon_name("folder-new-symbolic");
-    new_folder.add_css_class("header-btn");
-    new_folder.set_size_request(28, 28);
-    new_folder.set_valign(gtk::Align::Center);
-    new_folder.set_tooltip_text(Some("New folder"));
-    new_folder.set_sensitive(false);
+    // New folder lives in the path bar menu and on Ctrl+Shift+N; the
+    // action is disabled where folders cannot be created (Trash, Network).
+    let new_folder = gio::SimpleAction::new("new-folder", None);
+    new_folder.set_enabled(false);
+
+    // Search button: opens the filter in place of the path bar.
+    let search_button = gtk::Button::from_icon_name("system-search-symbolic");
+    search_button.add_css_class("header-btn");
+    search_button.set_size_request(28, 28);
+    search_button.set_valign(gtk::Align::Center);
+    search_button.set_tooltip_text(Some("Filter (Ctrl+F)"));
+    search_button.set_action_name(Some("win.focus-filter"));
 
     // Live filter: replaces the path bar in the header while searching
     // (Ctrl+F), like Nautilus. It is hidden otherwise.
@@ -357,7 +363,7 @@ pub fn build(app: &adw::Application) {
     header.append(&back);
     header.append(&forward);
     header.append(&title_stack);
-    header.append(&new_folder);
+    header.append(&search_button);
     header.append(&view_switch);
 
     // Toggling one view button unchecks the other; the active view
@@ -802,11 +808,10 @@ pub fn build(app: &adw::Application) {
 
         let ctx = context();
         let window_clone = window.clone();
-        let new = gio::SimpleAction::new("new-folder", None);
-        new.connect_activate(move |_, _| {
+        new_folder.connect_activate(move |_, _| {
             new_folder_flow(&ctx, &window_clone);
         });
-        window.add_action(&new);
+        window.add_action(&new_folder);
 
         let ctx = context();
         let add_bookmark = gio::SimpleAction::new("add-bookmark", None);
@@ -860,12 +865,6 @@ pub fn build(app: &adw::Application) {
             }
         });
         window.add_action(&disconnect);
-
-        let ctx = context();
-        let window_clone = window.clone();
-        new_folder.connect_clicked(move |_| {
-            new_folder_flow(&ctx, &window_clone);
-        });
 
         let gtk_app = app.upcast_ref::<gtk::Application>();
         gtk_app.set_accels_for_action("win.rename-selection", &["F2"]);
@@ -999,7 +998,7 @@ struct NavContext {
     pill_text: gtk::Label,
     pill_detail: gtk::Label,
     empty: gtk::Label,
-    new_folder: gtk::Button,
+    new_folder: gio::SimpleAction,
     bookmarks: Rc<RefCell<Option<Vec<crate::bookmarks::Row>>>>,
     bookmark_menu: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
     server_menu: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
@@ -1151,7 +1150,7 @@ fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
     ctx.selection.set_selected(gtk::INVALID_LIST_POSITION);
     ctx.pill.set_visible(false);
     // New folder only exists outside the Trash (and Network).
-    ctx.new_folder.set_sensitive(allows_ops(&location));
+    ctx.new_folder.set_enabled(allows_ops(&location));
     if record {
         ctx.state.borrow_mut().history.push(location.clone());
     }
