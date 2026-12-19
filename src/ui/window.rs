@@ -236,7 +236,7 @@ pub fn build(app: &adw::Application) {
     sidebar_toggle.add_css_class("header-btn");
     sidebar_toggle.set_size_request(28, 28);
     sidebar_toggle.set_valign(gtk::Align::Center);
-    sidebar_toggle.set_tooltip_text(Some("Show or hide the sidebar (F9)"));
+    sidebar_toggle.set_tooltip_text(Some("Show or hide the sidebar (F9, Ctrl+B)"));
     sidebar_toggle.set_active(true);
     sidebar_toggle.update_property(&[gtk::accessible::Property::Label("Toggle sidebar")]);
     split
@@ -607,7 +607,7 @@ pub fn build(app: &adw::Application) {
         let controller = gtk::ShortcutController::new();
         controller.set_scope(gtk::ShortcutScope::Global);
         controller.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("F9"),
+            gtk::ShortcutTrigger::parse_string("F9|<Control>b"),
             Some(gtk::NamedAction::new("win.toggle-sidebar")),
         ));
         controller.add_shortcut(gtk::Shortcut::new(

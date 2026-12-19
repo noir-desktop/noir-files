@@ -43,6 +43,7 @@ cargo run
 | `Ctrl+F` / `Escape` | Focus filter / clear filter and return focus to list |
 | `Ctrl+Shift+N` | Create a new folder |
 | `F2` / `Delete` | Rename / move selected item to Trash |
+| `F9` / `Ctrl+B` | Show or hide the left sidebar |
 | `Ctrl+D` | Bookmark the current folder |
 | `Menu` / `Shift+F10` / Right click | Open context menu |
 
