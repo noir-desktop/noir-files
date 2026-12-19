@@ -67,8 +67,13 @@ pub fn build(app: &adw::Application) {
     let toasts = adw::ToastOverlay::new();
     window.set_content(Some(&toasts));
 
-    let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    toasts.set_child(Some(&hbox));
+    // Fixed 232px sidebar on every window size (min = max).
+    let split = adw::OverlaySplitView::new();
+    split.set_min_sidebar_width(232.0);
+    split.set_max_sidebar_width(232.0);
+    split.set_show_sidebar(true);
+    split.set_collapsed(false);
+    toasts.set_child(Some(&split));
 
     let state = Rc::new(RefCell::new(State {
         location: Location::Path(glib::home_dir()),
@@ -162,8 +167,8 @@ pub fn build(app: &adw::Application) {
             }),
         )
     };
-    hbox.append(&sidebar.widget);
-    hbox.append(&main_pane);
+    split.set_sidebar(Some(&sidebar.widget));
+    split.set_content(Some(&main_pane));
 
     // Open folders on double-click or Enter; files open in the default app.
     {
