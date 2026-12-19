@@ -66,4 +66,4 @@ Issues and pull requests are welcome at [noir-desktop/noir-files](https://github
 
 ## License
 
-MIT
+MIT, Copyright (c) 2026 Fernando Moreira. See [LICENSE](LICENSE).
