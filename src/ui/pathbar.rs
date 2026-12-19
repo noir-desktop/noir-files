@@ -13,6 +13,7 @@ use super::window::Location;
 pub struct PathBar {
     /// Styled root, packed into the header.
     pub widget: gtk::Box,
+    home_icon: gtk::Image,
     segments: gtk::Box,
     menu_button: gtk::MenuButton,
     current_text: Rc<std::cell::RefCell<String>>,
@@ -26,11 +27,19 @@ impl PathBar {
         widget.set_hexpand(true);
 
         let home_icon = gtk::Image::from_icon_name("go-home-symbolic");
+        home_icon.set_pixel_size(14);
+        home_icon.add_css_class("path-icon");
         widget.append(&home_icon);
 
-        let segments = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        segments.set_hexpand(true);
-        widget.append(&segments);
+        let segments = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        segments.set_valign(gtk::Align::Center);
+        let segments_scroll = gtk::ScrolledWindow::new();
+        segments_scroll.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
+        segments_scroll.set_propagate_natural_width(false);
+        segments_scroll.set_propagate_natural_height(false);
+        segments_scroll.set_hexpand(true);
+        segments_scroll.set_child(Some(&segments));
+        widget.append(&segments_scroll);
 
         let group = gio::SimpleActionGroup::new();
         let current_text = Rc::new(std::cell::RefCell::new(String::new()));
@@ -40,18 +49,32 @@ impl PathBar {
             move |_, _| copied(current_text.borrow().clone())
         });
         group.add_action(&copy);
+        for name in [
+            "new-document-empty",
+            "open-with",
+            "reload",
+            "paste",
+            "paste-link",
+            "select-all",
+            "properties",
+        ] {
+            group.add_action(&gio::SimpleAction::new(name, None));
+        }
 
-        let menu = gio::Menu::new();
-        menu.append(Some("Copy path"), Some("pathbar.copy-path"));
+        let menu = build_pathbar_menu();
         let menu_button = gtk::MenuButton::new();
         menu_button.set_icon_name("view-more-symbolic");
         menu_button.set_menu_model(Some(&menu));
         menu_button.add_css_class("flat");
+        menu_button.add_css_class("path-kebab");
+        menu_button.set_size_request(22, 22);
+        menu_button.set_valign(gtk::Align::Center);
         menu_button.insert_action_group("pathbar", Some(&group));
         widget.append(&menu_button);
 
         Self {
             widget,
+            home_icon,
             segments,
             menu_button,
             current_text,
@@ -66,6 +89,18 @@ impl PathBar {
         }
         *self.current_text.borrow_mut() = location.title();
         self.menu_button.set_tooltip_text(Some("Path options"));
+        let icon_name = match location {
+            Location::Network | Location::Remote(_) => "network-server-symbolic",
+            Location::Trash => "user-trash-symbolic",
+            Location::Path(path) => {
+                if path.starts_with(crate::places::home_dir()) {
+                    "go-home-symbolic"
+                } else {
+                    "folder-symbolic"
+                }
+            }
+        };
+        self.home_icon.set_icon_name(Some(icon_name));
 
         match location {
             Location::Path(path) => {
@@ -101,4 +136,49 @@ impl PathBar {
             }
         }
     }
+}
+
+fn path_menu_item(label: &str, action: &str, accel: Option<&str>) -> gio::MenuItem {
+    let item = gio::MenuItem::new(Some(label), Some(action));
+    if let Some(accel) = accel {
+        item.set_attribute_value("accel", Some(&accel.to_variant()));
+    }
+    item
+}
+
+fn build_pathbar_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+
+    let create_section = gio::Menu::new();
+    create_section.append_item(&path_menu_item(
+        "New Folder…",
+        "win.new-folder",
+        Some("<Shift><Control>n"),
+    ));
+    let new_doc_submenu = gio::Menu::new();
+    new_doc_submenu.append(Some("Empty Document"), Some("pathbar.new-document-empty"));
+    create_section.append_submenu(Some("New Document"), &new_doc_submenu);
+    create_section.append_item(&path_menu_item("Open With…", "pathbar.open-with", None));
+    menu.append_section(None, &create_section);
+
+    let location_section = gio::Menu::new();
+    location_section.append_item(&path_menu_item("Reload", "pathbar.reload", Some("F5")));
+    location_section.append_item(&path_menu_item("Copy Location", "pathbar.copy-path", None));
+    menu.append_section(None, &location_section);
+
+    let edit_section = gio::Menu::new();
+    edit_section.append_item(&path_menu_item("Paste", "pathbar.paste", None));
+    edit_section.append_item(&path_menu_item("Paste as Link", "pathbar.paste-link", None));
+    edit_section.append_item(&path_menu_item("Select All", "pathbar.select-all", None));
+    menu.append_section(None, &edit_section);
+
+    let props_section = gio::Menu::new();
+    props_section.append_item(&path_menu_item(
+        "Properties",
+        "pathbar.properties",
+        Some("<Alt>Return"),
+    ));
+    menu.append_section(None, &props_section);
+
+    menu
 }

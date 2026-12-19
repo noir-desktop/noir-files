@@ -1,7 +1,6 @@
 //! Full-height sidebar: header with title and menu plus places and bookmarks.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -13,17 +12,17 @@ pub enum Place {
     Home,
     Network,
     Trash,
-    Dir(PathBuf),
+    Special(crate::places::SpecialDir),
 }
 
 impl Place {
-    /// Row label. Home directories collapse to `~` like the Paper.
+    /// Row label. Special folders use their native folder name without `~/`.
     pub fn label(&self) -> String {
         match self {
             Self::Home => "Home".to_string(),
             Self::Network => "Network".to_string(),
             Self::Trash => "Trash".to_string(),
-            Self::Dir(path) => crate::places::dir_label(path),
+            Self::Special(dir) => dir.label.clone(),
         }
     }
 
@@ -33,7 +32,7 @@ impl Place {
             Self::Home => "go-home-symbolic",
             Self::Network => "network-server-symbolic",
             Self::Trash => "user-trash-symbolic",
-            Self::Dir(_) => "folder-symbolic",
+            Self::Special(dir) => dir.icon_name,
         }
     }
 }
@@ -57,9 +56,10 @@ pub struct Sidebar {
     list: gtk::ListBox,
     rows: Rc<RefCell<Vec<(gtk::ListBoxRow, Target)>>>,
     updating: Rc<Cell<bool>>,
-    servers_title: gtk::Label,
+    servers_divider: gtk::Separator,
     servers: gtk::ListBox,
     server_rows: Rc<RefCell<Vec<(gtk::ListBoxRow, String)>>>,
+    on_disconnect: Rc<dyn Fn(String)>,
 }
 
 impl Sidebar {
@@ -68,6 +68,7 @@ impl Sidebar {
     pub fn new(
         on_select: Rc<dyn Fn(super::window::Location)>,
         on_missing: Rc<dyn Fn()>,
+        on_disconnect: Rc<dyn Fn(String)>,
         about: Rc<dyn Fn()>,
     ) -> Self {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -83,19 +84,35 @@ impl Sidebar {
         title.set_margin_start(20);
         header.append(&title);
 
-        let menu = gio::Menu::new();
-        menu.append(Some("About noir-files"), Some("sidebar.about"));
+        let menu = build_sidebar_menu();
         let menu_button = gtk::MenuButton::new();
         menu_button.set_icon_name("open-menu-symbolic");
         menu_button.set_menu_model(Some(&menu));
         menu_button.set_margin_end(10);
+        menu_button.set_size_request(28, 28);
+        menu_button.set_valign(gtk::Align::Center);
         menu_button.add_css_class("flat");
+        menu_button.add_css_class("sidebar-menu-btn");
         header.append(&menu_button);
 
         let group = gio::SimpleActionGroup::new();
         let about_action = gio::SimpleAction::new("about", None);
         about_action.connect_activate(move |_, _| about());
         group.add_action(&about_action);
+        for (name, enabled) in [
+            ("new-window", true),
+            ("new-tab", true),
+            ("show-all-tabs", true),
+            ("undo", false),
+            ("redo", false),
+            ("preferences", true),
+            ("shortcuts", true),
+            ("help", true),
+        ] {
+            let action = gio::SimpleAction::new(name, None);
+            action.set_enabled(enabled);
+            group.add_action(&action);
+        }
         menu_button.insert_action_group("sidebar", Some(&group));
 
         widget.append(&header);
@@ -138,17 +155,16 @@ impl Sidebar {
             });
         }
 
-        // Mounted servers pinned below the scroll area.
-        let servers_title = gtk::Label::new(Some("Mounted servers"));
-        servers_title.add_css_class("servers-title");
-        servers_title.set_xalign(0.0);
-        servers_title.set_visible(false);
+        // Mounted servers pinned below the scroll area, separated by a hairline.
+        let servers_divider = gtk::Separator::new(gtk::Orientation::Horizontal);
+        servers_divider.add_css_class("sidebar-divider");
+        servers_divider.set_visible(false);
         let servers = gtk::ListBox::new();
         servers.add_css_class("navigation-sidebar");
         servers.set_selection_mode(gtk::SelectionMode::Single);
         let servers_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
         servers_box.add_css_class("servers");
-        servers_box.append(&servers_title);
+        servers_box.append(&servers_divider);
         servers_box.append(&servers);
         widget.append(&servers_box);
         let server_rows: Rc<RefCell<Vec<(gtk::ListBoxRow, String)>>> =
@@ -174,9 +190,10 @@ impl Sidebar {
             list,
             rows,
             updating,
-            servers_title,
+            servers_divider,
             servers,
             server_rows,
+            on_disconnect,
         }
     }
 
@@ -190,40 +207,54 @@ impl Sidebar {
             let mut rows = self.rows.borrow_mut();
             rows.clear();
 
-            let mut targets = vec![
+            let top = vec![
                 Target::Place(Place::Home),
                 Target::Place(Place::Network),
                 Target::Place(Place::Trash),
             ];
-            targets.extend(
-                crate::places::special_dirs()
-                    .into_iter()
-                    .map(|dir| Target::Place(Place::Dir(dir.path))),
-            );
-            for (uri, label) in bookmarks {
-                targets.push(Target::Bookmark {
+            let specials: Vec<Target> = crate::places::special_dirs()
+                .into_iter()
+                .map(|dir| Target::Place(Place::Special(dir)))
+                .collect();
+            let bookmark_targets: Vec<Target> = bookmarks
+                .iter()
+                .map(|(uri, label)| Target::Bookmark {
                     uri: uri.clone(),
                     label: label.clone(),
-                });
-            }
+                })
+                .collect();
 
             let home = crate::places::home_dir();
-            for target in targets {
-                let (label, icon, dim) = match &target {
-                    Target::Place(place) => (place.label(), place.icon_name().to_string(), false),
-                    Target::Bookmark { uri, label } => {
-                        let icon = if uri.starts_with("file://") {
-                            "folder-symbolic"
-                        } else {
-                            "network-server-symbolic"
-                        };
-                        let missing = is_missing_bookmark(uri, &home);
-                        (label.clone(), icon.to_string(), missing)
-                    }
-                };
-                let row = self.place_row(&label, &icon, dim);
-                self.list.append(&row);
-                rows.push((row, target));
+            let mut append_group = |group: Vec<Target>| {
+                for target in group {
+                    let (label, icon, dim) = match &target {
+                        Target::Place(place) => {
+                            (place.label(), place.icon_name().to_string(), false)
+                        }
+                        Target::Bookmark { uri, label } => {
+                            let icon = if uri.starts_with("file://") {
+                                "folder-symbolic"
+                            } else {
+                                "network-server-symbolic"
+                            };
+                            let missing = is_missing_bookmark(uri, &home);
+                            (label.clone(), icon.to_string(), missing)
+                        }
+                    };
+                    let row = self.place_row(&label, &icon, dim);
+                    self.list.append(&row);
+                    rows.push((row, target));
+                }
+            };
+
+            append_group(top);
+            if !specials.is_empty() {
+                self.list.append(&divider_row());
+                append_group(specials);
+            }
+            if !bookmark_targets.is_empty() {
+                self.list.append(&divider_row());
+                append_group(bookmark_targets);
             }
         }
 
@@ -339,28 +370,35 @@ impl Sidebar {
                 row.add_controller(press);
             }
         }
-        self.servers_title.set_visible(!mounts.is_empty());
+        self.servers_divider.set_visible(!mounts.is_empty());
         self.updating.set(false);
     }
 
     fn server_row(&self, name: &str, uri: &str) -> gtk::ListBoxRow {
         let row = gtk::ListBoxRow::new();
+        row.add_css_class("server-sidebar-row");
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let icon = gtk::Image::from_icon_name("network-server-symbolic");
         icon.set_pixel_size(16);
         icon.add_css_class("place-icon");
-        let texts = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        texts.set_hexpand(true);
         let name_label = gtk::Label::new(Some(name));
         name_label.set_xalign(0.0);
-        let uri_label = gtk::Label::new(Some(&crate::server::display_uri(uri)));
-        uri_label.set_xalign(0.0);
-        uri_label.add_css_class("server-uri");
-        uri_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        texts.append(&name_label);
-        texts.append(&uri_label);
+        name_label.set_hexpand(true);
+        name_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+
+        let disconnect = gtk::Button::from_icon_name("network-offline-symbolic");
+        disconnect.add_css_class("flat");
+        disconnect.add_css_class("server-unplug");
+        disconnect.set_size_request(24, 24);
+        disconnect.set_valign(gtk::Align::Center);
+        disconnect.set_tooltip_text(Some("Disconnect"));
+        let uri_owned = uri.to_string();
+        let on_disconnect = Rc::clone(&self.on_disconnect);
+        disconnect.connect_clicked(move |_| on_disconnect(uri_owned.clone()));
+
         content.append(&icon);
-        content.append(&texts);
+        content.append(&name_label);
+        content.append(&disconnect);
         row.set_child(Some(&content));
         row.set_tooltip_text(Some(&crate::server::display_uri(uri)));
         row
@@ -387,10 +425,73 @@ impl Sidebar {
     }
 }
 
+fn menu_item(label: &str, action: &str, accel: Option<&str>) -> gio::MenuItem {
+    let item = gio::MenuItem::new(Some(label), Some(action));
+    if let Some(accel) = accel {
+        item.set_attribute_value("accel", Some(&accel.to_variant()));
+    }
+    item
+}
+
+fn build_sidebar_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+
+    let windows = gio::Menu::new();
+    windows.append_item(&menu_item(
+        "New Window",
+        "sidebar.new-window",
+        Some("<Control>n"),
+    ));
+    windows.append_item(&menu_item("New Tab", "sidebar.new-tab", Some("<Control>t")));
+    windows.append_item(&menu_item(
+        "Show All Tabs",
+        "sidebar.show-all-tabs",
+        Some("<Shift><Control>o"),
+    ));
+    menu.append_section(None, &windows);
+
+    let history = gio::Menu::new();
+    history.append_item(&menu_item("Undo", "sidebar.undo", Some("<Control>z")));
+    history.append_item(&menu_item(
+        "Redo",
+        "sidebar.redo",
+        Some("<Shift><Control>z"),
+    ));
+    menu.append_section(None, &history);
+
+    let app_section = gio::Menu::new();
+    app_section.append_item(&menu_item(
+        "Preferences",
+        "sidebar.preferences",
+        Some("<Control>comma"),
+    ));
+    app_section.append_item(&menu_item(
+        "Keyboard Shortcuts",
+        "sidebar.shortcuts",
+        Some("<Control>question"),
+    ));
+    app_section.append_item(&menu_item("Help", "sidebar.help", Some("F1")));
+    app_section.append_item(&menu_item("About Files", "sidebar.about", None));
+    menu.append_section(None, &app_section);
+
+    menu
+}
+
+fn divider_row() -> gtk::ListBoxRow {
+    let row = gtk::ListBoxRow::new();
+    row.add_css_class("sidebar-divider-row");
+    row.set_selectable(false);
+    row.set_activatable(false);
+    let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+    sep.add_css_class("sidebar-divider");
+    row.set_child(Some(&sep));
+    row
+}
+
 fn place_location(place: &Place) -> super::window::Location {
     match place {
         Place::Home => super::window::Location::Path(crate::places::home_dir()),
-        Place::Dir(path) => super::window::Location::Path(path.clone()),
+        Place::Special(dir) => super::window::Location::Path(dir.path.clone()),
         Place::Trash => super::window::Location::Trash,
         Place::Network => super::window::Location::Network,
     }

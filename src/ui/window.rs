@@ -173,12 +173,18 @@ pub fn build(app: &adw::Application) {
     let icons = Rc::new(crate::icons::IconSet::load());
     let list = build_column_view(&selection, &menu_state, &icons);
     let scrolled = gtk::ScrolledWindow::new();
+    scrolled.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scrolled.set_propagate_natural_width(false);
+    scrolled.set_propagate_natural_height(false);
     scrolled.set_child(Some(&list));
     scrolled.set_vexpand(true);
     scrolled.set_hexpand(true);
 
     let grid = super::grid::build_grid(&selection, &menu_state, &icons);
     let grid_scrolled = gtk::ScrolledWindow::new();
+    grid_scrolled.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    grid_scrolled.set_propagate_natural_width(false);
+    grid_scrolled.set_propagate_natural_height(false);
     grid_scrolled.set_child(Some(&grid));
     grid_scrolled.set_vexpand(true);
     grid_scrolled.set_hexpand(true);
@@ -220,9 +226,15 @@ pub fn build(app: &adw::Application) {
     overlay.add_overlay(&empty);
 
     let back = gtk::Button::from_icon_name("go-previous-symbolic");
+    back.add_css_class("header-btn");
+    back.set_size_request(28, 28);
+    back.set_valign(gtk::Align::Center);
     back.set_tooltip_text(Some("Back"));
     back.set_sensitive(false);
     let forward = gtk::Button::from_icon_name("go-next-symbolic");
+    forward.add_css_class("header-btn");
+    forward.set_size_request(28, 28);
+    forward.set_valign(gtk::Align::Center);
     forward.set_tooltip_text(Some("Forward"));
     forward.set_sensitive(false);
 
@@ -232,15 +244,22 @@ pub fn build(app: &adw::Application) {
             copy_text(&toasts, &text);
         })
     });
+    pathbar.widget.set_valign(gtk::Align::Center);
+    pathbar.widget.set_size_request(-1, 28);
 
     let new_folder = gtk::Button::from_icon_name("folder-new-symbolic");
+    new_folder.add_css_class("header-btn");
+    new_folder.set_size_request(28, 28);
+    new_folder.set_valign(gtk::Align::Center);
     new_folder.set_tooltip_text(Some("New folder"));
     new_folder.set_sensitive(false);
 
     // Live filter: sits between the path bar and New folder.
     let filter = gtk::SearchEntry::new();
+    filter.add_css_class("header-filter");
     filter.set_placeholder_text(Some("Filter"));
-    filter.set_size_request(184, -1);
+    filter.set_size_request(184, 28);
+    filter.set_valign(gtk::Align::Center);
     filter.set_tooltip_text(Some("Filter (Ctrl+F)"));
     {
         let state = Rc::clone(&state);
@@ -263,11 +282,15 @@ pub fn build(app: &adw::Application) {
     // View switch: list and grid toggles right of New folder.
     let view_switch = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     view_switch.add_css_class("view-switch");
+    view_switch.set_valign(gtk::Align::Center);
+    view_switch.set_size_request(-1, 28);
     let list_button = gtk::ToggleButton::new();
     list_button.set_icon_name("view-list-symbolic");
+    list_button.set_size_request(24, 22);
     list_button.set_tooltip_text(Some("List view"));
     let grid_button = gtk::ToggleButton::new();
     grid_button.set_icon_name("view-grid-symbolic");
+    grid_button.set_size_request(24, 22);
     grid_button.set_tooltip_text(Some("Grid view"));
     view_switch.append(&list_button);
     view_switch.append(&grid_button);
@@ -533,6 +556,8 @@ pub fn build(app: &adw::Application) {
         let navigate = Rc::clone(&navigate);
         let missing_toasts = toasts.clone();
         let about_toasts = toasts.clone();
+        let disconnect_ctx = context();
+        let disconnect_win = window.clone();
         Sidebar::new(
             Rc::new(move |location| {
                 navigate(location);
@@ -540,8 +565,11 @@ pub fn build(app: &adw::Application) {
             Rc::new(move || {
                 missing_toasts.add_toast(adw::Toast::new("Folder not found"));
             }),
+            Rc::new(move |uri| {
+                disconnect_server(&disconnect_ctx, &disconnect_win, &uri);
+            }),
             Rc::new(move || {
-                about_toasts.add_toast(adw::Toast::new("noir-files POC, Task 6"));
+                about_toasts.add_toast(adw::Toast::new("noir-files POC, Task 8"));
             }),
         )
     };
@@ -722,17 +750,31 @@ pub fn build(app: &adw::Application) {
         gtk_app.set_accels_for_action("win.toggle-folder-bookmark", &["<Control>d"]);
     }
 
-    // Network page: address entry plus Connect, sharing the opener.
-    {
-        let ctx = context();
-        let window_clone = window.clone();
-        let page = super::network::NetworkPage::new(Rc::new(move |text| {
-            connect_server(&ctx, &window_clone, &text);
-        }));
+    // Network page: connected servers list plus Connect to server bar.
+    let network_page = {
+        let connect_ctx = context();
+        let connect_win = window.clone();
+        let open_ctx = context();
+        let open_win = window.clone();
+        let disc_ctx = context();
+        let disc_win = window.clone();
+        let page = super::network::NetworkPage::new(
+            Rc::new(move |text| {
+                connect_server(&connect_ctx, &connect_win, &text);
+            }),
+            Rc::new(move |uri| {
+                open_remote(&open_ctx, &open_win, uri, true);
+            }),
+            Rc::new(move |uri| {
+                disconnect_server(&disc_ctx, &disc_win, &uri);
+            }),
+        );
+        page.refresh(&server_mounts());
         stack.add_named(&page.widget, Some("network"));
-    }
+        page
+    };
 
-    // Mounted servers pinned to the sidebar bottom, kept live.
+    // Mounted servers pinned to the sidebar bottom and network page, kept live.
     {
         sync_servers_now(
             &sidebar,
@@ -742,22 +784,26 @@ pub fn build(app: &adw::Application) {
         let volume_monitor = gio::VolumeMonitor::get();
         {
             let sidebar = sidebar.clone();
+            let network_page = network_page.clone();
             let server_menu = Rc::clone(&server_menu_handler);
             let state = Rc::clone(&state);
             volume_monitor.connect_mount_added(move |_, _| {
                 if let Some(current) = state.borrow().current() {
                     sync_servers_now(&sidebar, &server_menu, &current);
                 }
+                network_page.refresh(&server_mounts());
             });
         }
         {
             let sidebar = sidebar.clone();
+            let network_page = network_page.clone();
             let server_menu = Rc::clone(&server_menu_handler);
             let state = Rc::clone(&state);
             volume_monitor.connect_mount_removed(move |_, _| {
                 if let Some(current) = state.borrow().current() {
                     sync_servers_now(&sidebar, &server_menu, &current);
                 }
+                network_page.refresh(&server_mounts());
             });
         }
     }
@@ -947,7 +993,7 @@ pub(crate) fn location_uri(location: &Location) -> Option<String> {
 pub(crate) fn place_location(place: &Place) -> Location {
     match place {
         Place::Home => Location::Path(crate::places::home_dir()),
-        Place::Dir(path) => Location::Path(path.clone()),
+        Place::Special(dir) => Location::Path(dir.path.clone()),
         Place::Trash => Location::Trash,
         Place::Network => Location::Network,
     }

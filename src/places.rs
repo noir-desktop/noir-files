@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 /// A labeled local folder for the sidebar.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecialDir {
-    /// `~/Documents` style label, or the folder name outside Home.
+    /// Native folder name without `~/` (e.g. `Documents` or `Documentos`).
     pub label: String,
+    /// Dedicated symbolic icon name for this special folder.
+    pub icon_name: &'static str,
     /// Absolute path.
     pub path: PathBuf,
 }
@@ -19,15 +21,31 @@ pub fn home_dir() -> PathBuf {
 /// Special folders that exist on disk: Desktop, Documents, Downloads, ...
 pub fn special_dirs() -> Vec<SpecialDir> {
     use glib::UserDirectory::{Desktop, Documents, Downloads, Music, Pictures, Videos};
-    [Desktop, Documents, Downloads, Music, Pictures, Videos]
-        .into_iter()
-        .filter_map(glib::user_special_dir)
-        .filter(|path| path.is_dir())
-        .map(|path| SpecialDir {
-            label: dir_label(&path),
+    [
+        (Desktop, "user-desktop-symbolic"),
+        (Documents, "folder-documents-symbolic"),
+        (Downloads, "folder-download-symbolic"),
+        (Pictures, "folder-pictures-symbolic"),
+        (Music, "folder-music-symbolic"),
+        (Videos, "folder-videos-symbolic"),
+    ]
+    .into_iter()
+    .filter_map(|(kind, icon_name)| {
+        let path = glib::user_special_dir(kind)?;
+        if !path.is_dir() {
+            return None;
+        }
+        let label = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir_label(&path));
+        Some(SpecialDir {
+            label,
+            icon_name,
             path,
         })
-        .collect()
+    })
+    .collect()
 }
 
 /// `~/hub` for folders under Home, the folder name outside of it.
@@ -88,17 +106,16 @@ mod tests {
     }
 
     #[test]
-    fn special_dirs_exist_and_carry_labels() {
+    fn special_dirs_exist_and_carry_native_labels_and_icons() {
         for dir in special_dirs() {
             assert!(dir.path.is_dir(), "{} is missing", dir.path.display());
             assert!(!dir.label.is_empty());
-            if let Ok(rest) = dir.path.strip_prefix(home_dir()) {
-                assert!(
-                    dir.label.starts_with("~/") || rest.as_os_str().is_empty(),
-                    "unexpected label {}",
-                    dir.label
-                );
-            }
+            assert!(
+                !dir.label.starts_with("~/"),
+                "unexpected tilde in {}",
+                dir.label
+            );
+            assert!(!dir.icon_name.is_empty());
         }
     }
 

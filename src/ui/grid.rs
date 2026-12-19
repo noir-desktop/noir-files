@@ -24,15 +24,20 @@ pub fn build_grid(
     let setup_icons = Rc::clone(icons);
     factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("grid item");
-        let cell = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let cell = gtk::Box::new(gtk::Orientation::Vertical, 6);
         cell.add_css_class("grid-cell");
         cell.set_size_request(96, -1);
+        cell.set_halign(gtk::Align::Center);
+        cell.set_valign(gtk::Align::Start);
         let icon = gtk::Image::new();
         let label = gtk::Label::new(None);
         label.add_css_class("grid-label");
         label.set_halign(gtk::Align::Center);
         label.set_justify(gtk::Justification::Center);
         label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        label.set_width_chars(11);
+        label.set_max_width_chars(11);
         label.set_lines(2);
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         cell.append(&icon);
@@ -91,5 +96,9 @@ pub fn build_grid(
             item.is_selected(),
         );
     });
-    gtk::GridView::new(Some(selection.clone()), Some(factory))
+    let grid = gtk::GridView::new(Some(selection.clone()), Some(factory));
+    grid.add_css_class("file-grid");
+    grid.set_min_columns(4);
+    grid.set_max_columns(8);
+    grid
 }
