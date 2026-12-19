@@ -1,0 +1,12 @@
+[package]
+name = "noir-files"
+version = "0.1.0"
+edition = "2024"
+description = "Throwaway POC file manager in Rust and GTK4 with the Terminal Noir theme"
+license = "MIT"
+
+[dependencies]
+gtk4 = { version = "0.9", features = ["v4_18"] }
+libadwaita = { version = "0.7", features = ["v1_7"] }
+gio = { version = "0.20" }
+glib = { version = "0.20" }

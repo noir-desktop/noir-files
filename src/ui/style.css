@@ -1,0 +1,118 @@
+@define-color noir_base #0B0B0C;
+@define-color noir_raised #121214;
+@define-color noir_elevated #18181B;
+@define-color noir_border #222226;
+@define-color noir_text #F4F4F5;
+@define-color noir_muted #A1A1AA;
+@define-color noir_faint #6B6B74;
+@define-color noir_accent #F5A623;
+@define-color noir_selected #2E220F;
+@define-color noir_destructive #FFB7B0;
+
+window {
+  background-color: @noir_base;
+  color: @noir_text;
+  font-family: Inter, sans-serif;
+  font-size: 14px;
+}
+
+.sidebar {
+  background-color: @noir_raised;
+  border-right: 1px solid @noir_border;
+}
+
+.sidebar-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: @noir_text;
+}
+
+.sidebar list.navigation-sidebar {
+  background-color: transparent;
+  padding: 4px 8px 12px;
+}
+
+.sidebar list.navigation-sidebar row {
+  min-height: 32px;
+  border-radius: 6px;
+  padding: 0 10px;
+  color: @noir_text;
+}
+
+.sidebar list.navigation-sidebar row:selected {
+  background-color: @noir_selected;
+  color: @noir_accent;
+  font-weight: 500;
+}
+
+.sidebar .place-icon {
+  color: @noir_muted;
+}
+
+.sidebar row:selected .place-icon {
+  color: @noir_accent;
+}
+
+.sidebar .dim {
+  color: @noir_faint;
+}
+
+.main-header {
+  background-color: @noir_raised;
+  border-bottom: 1px solid @noir_border;
+  padding: 0 12px;
+}
+
+.pathbar {
+  background-color: @noir_base;
+  border: 1px solid @noir_border;
+  border-radius: 6px;
+  padding: 0 10px;
+  color: @noir_text;
+}
+
+columnview {
+  background-color: transparent;
+}
+
+columnview header button {
+  color: @noir_muted;
+  font-size: 12px;
+  font-weight: 600;
+  background: none;
+  border: none;
+  box-shadow: none;
+  padding: 0 24px;
+  min-height: 32px;
+}
+
+.file-cell {
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+}
+
+.file-cell.selected {
+  background-color: @noir_selected;
+  border-color: @noir_accent;
+}
+
+.file-cell .file-name {
+  color: @noir_text;
+  font-size: 14px;
+}
+
+.file-cell.selected .file-name {
+  color: @noir_accent;
+  font-weight: 500;
+}
+
+.file-cell .mono {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 12px;
+  color: @noir_muted;
+}
+
+.file-cell.selected .mono {
+  color: @noir_text;
+}

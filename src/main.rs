@@ -1,0 +1,13 @@
+//! noir-files: throwaway POC file manager in Rust and GTK4 (Terminal Noir).
+
+mod fsmodel;
+mod ui;
+
+use gio::prelude::*;
+
+fn main() -> glib::ExitCode {
+    let app =
+        libadwaita::Application::new(Some("dev.noir.Files"), gio::ApplicationFlags::FLAGS_NONE);
+    app.connect_activate(ui::window::build);
+    app.run()
+}
