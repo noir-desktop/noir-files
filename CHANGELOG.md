@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/noir-desktop/noir-files/compare/v0.4.0...v0.5.0) (2026-12-19)
+
+
+### Features
+
+* **places:** show external drives in the sidebar with eject ([78735f9](https://github.com/noir-desktop/noir-files/commit/78735f9b7ff1ac373710ba13d0b79eabad6421bf))
+
 ## [0.4.0](https://github.com/noir-desktop/noir-files/compare/v0.3.0...v0.4.0) (2026-12-19)
 
 
