@@ -52,9 +52,12 @@ sh scripts/install.sh
 | `F2` / `Delete` | Rename / move selected item to Trash |
 | `Ctrl+A` / `Ctrl+Shift+A` | Select all visible items / clear the selection |
 | `Ctrl+Shift+I` | Invert the selection |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste files, with `(copy)` names in place |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo the last file operation |
 | `F9` / `Ctrl+B` | Show or hide the left sidebar |
 | `Ctrl+D` | Bookmark the current folder |
 | `Menu` / `Shift+F10` / Right click | Open context menu |
+| Drag and drop | Drop the selection onto a folder, a sidebar place or the Trash; `Ctrl` copies, `Shift` moves, `Alt` or right-button asks |
 
 ## Development
 
