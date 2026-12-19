@@ -5,6 +5,7 @@ mod fsmodel;
 mod history;
 mod ops;
 mod places;
+mod server;
 mod ui;
 mod view;
 

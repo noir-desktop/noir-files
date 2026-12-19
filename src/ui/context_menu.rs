@@ -51,6 +51,13 @@ pub fn bookmark_menu() -> gio::Menu {
     menu
 }
 
+/// Single-item menu for a mounted server row.
+pub fn server_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+    menu.append(Some("Disconnect"), Some("win.disconnect-server"));
+    menu
+}
+
 /// Show the row menu anchored at `rect` inside `parent`.
 pub fn popup(parent: &impl IsA<gtk::Widget>, rect: &gtk::gdk::Rectangle, state: &MenuState) {
     let popover = gtk::PopoverMenu::from_model(Some(&file_menu(state)));

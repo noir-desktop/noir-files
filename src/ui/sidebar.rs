@@ -57,6 +57,9 @@ pub struct Sidebar {
     list: gtk::ListBox,
     rows: Rc<RefCell<Vec<(gtk::ListBoxRow, Target)>>>,
     updating: Rc<Cell<bool>>,
+    servers_title: gtk::Label,
+    servers: gtk::ListBox,
+    server_rows: Rc<RefCell<Vec<(gtk::ListBoxRow, String)>>>,
 }
 
 impl Sidebar {
@@ -112,6 +115,7 @@ impl Sidebar {
         {
             let rows = Rc::clone(&rows);
             let updating = Rc::clone(&updating);
+            let on_select = Rc::clone(&on_select);
             list.connect_row_selected(move |_, row| {
                 if updating.get() {
                     return;
@@ -134,11 +138,45 @@ impl Sidebar {
             });
         }
 
+        // Mounted servers pinned below the scroll area.
+        let servers_title = gtk::Label::new(Some("Mounted servers"));
+        servers_title.add_css_class("servers-title");
+        servers_title.set_xalign(0.0);
+        servers_title.set_visible(false);
+        let servers = gtk::ListBox::new();
+        servers.add_css_class("navigation-sidebar");
+        servers.set_selection_mode(gtk::SelectionMode::Single);
+        let servers_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        servers_box.add_css_class("servers");
+        servers_box.append(&servers_title);
+        servers_box.append(&servers);
+        widget.append(&servers_box);
+        let server_rows: Rc<RefCell<Vec<(gtk::ListBoxRow, String)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        {
+            let server_rows = Rc::clone(&server_rows);
+            let updating = Rc::clone(&updating);
+            let on_select = Rc::clone(&on_select);
+            servers.connect_row_selected(move |_, row| {
+                if updating.get() {
+                    return;
+                }
+                let Some(selected) = row else { return };
+                let server_rows = server_rows.borrow();
+                if let Some((_, uri)) = server_rows.iter().find(|(r, _)| r == selected) {
+                    on_select(super::window::Location::Remote(uri.clone()));
+                }
+            });
+        }
+
         Self {
             widget,
             list,
             rows,
             updating,
+            servers_title,
+            servers,
+            server_rows,
         }
     }
 
@@ -193,6 +231,20 @@ impl Sidebar {
         self.set_active_location(current);
     }
 
+    /// Highlight the mounted server matching `current`.
+    pub fn highlight_server(&self, current: &super::window::Location) {
+        self.updating.set(true);
+        let current_uri = super::window::location_uri(current);
+        let server_rows = self.server_rows.borrow();
+        for (row, uri) in server_rows.iter() {
+            if Some(uri) == current_uri.as_ref() {
+                self.servers.select_row(Some(row));
+                break;
+            }
+        }
+        self.updating.set(false);
+    }
+
     /// Highlight the row matching `current` without firing the callback.
     pub fn set_active_location(&self, current: &super::window::Location) {
         self.updating.set(true);
@@ -236,6 +288,82 @@ impl Sidebar {
                 row.add_controller(press);
             }
         }
+    }
+
+    /// Rebuild the mounted-servers section, highlighting `current`.
+    /// Rows navigate on click and disconnect on right-click.
+    pub fn refresh_servers(
+        &self,
+        mounts: &[(String, String)],
+        current: &super::window::Location,
+        on_menu: &Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
+    ) {
+        self.updating.set(true);
+        while let Some(child) = self.servers.first_child() {
+            self.servers.remove(&child);
+        }
+        {
+            let mut server_rows = self.server_rows.borrow_mut();
+            server_rows.clear();
+            for (name, uri) in mounts {
+                let row = self.server_row(name, uri);
+                self.servers.append(&row);
+                server_rows.push((row, uri.clone()));
+            }
+        }
+        let current_uri = super::window::location_uri(current);
+        {
+            let server_rows = self.server_rows.borrow();
+            for (row, uri) in server_rows.iter() {
+                if Some(uri) == current_uri.as_ref() {
+                    self.servers.select_row(Some(row));
+                    break;
+                }
+            }
+            for (row, uri) in server_rows.iter() {
+                let press = gtk::GestureClick::new();
+                press.set_button(3);
+                press.connect_pressed({
+                    let row = row.clone();
+                    let uri = uri.clone();
+                    let on_menu = Rc::clone(on_menu);
+                    move |gesture, _pressed, x, y| {
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                        on_menu(
+                            uri.clone(),
+                            row.clone(),
+                            gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1),
+                        );
+                    }
+                });
+                row.add_controller(press);
+            }
+        }
+        self.servers_title.set_visible(!mounts.is_empty());
+        self.updating.set(false);
+    }
+
+    fn server_row(&self, name: &str, uri: &str) -> gtk::ListBoxRow {
+        let row = gtk::ListBoxRow::new();
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let icon = gtk::Image::from_icon_name("network-server-symbolic");
+        icon.set_pixel_size(16);
+        icon.add_css_class("place-icon");
+        let texts = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        texts.set_hexpand(true);
+        let name_label = gtk::Label::new(Some(name));
+        name_label.set_xalign(0.0);
+        let uri_label = gtk::Label::new(Some(&crate::server::display_uri(uri)));
+        uri_label.set_xalign(0.0);
+        uri_label.add_css_class("server-uri");
+        uri_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        texts.append(&name_label);
+        texts.append(&uri_label);
+        content.append(&icon);
+        content.append(&texts);
+        row.set_child(Some(&content));
+        row.set_tooltip_text(Some(&crate::server::display_uri(uri)));
+        row
     }
 
     fn place_row(&self, label: &str, icon_name: &str, dim: bool) -> gtk::ListBoxRow {

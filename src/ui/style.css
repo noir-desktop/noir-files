@@ -138,6 +138,30 @@ window {
   font-weight: 500;
 }
 
+.network-art {
+  color: @noir_accent;
+  margin-bottom: 4px;
+}
+
+.servers-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: @noir_muted;
+  padding: 8px 20px 0;
+}
+
+.servers list.navigation-sidebar row {
+  min-height: 32px;
+  border-radius: 6px;
+  padding: 0 10px;
+}
+
+.server-uri {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  color: @noir_faint;
+}
+
 .pathbar {
   background-color: @noir_base;
   border: 1px solid @noir_border;

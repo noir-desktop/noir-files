@@ -36,8 +36,7 @@ impl Location {
         match self {
             Self::Path(path) => path.to_string_lossy().into_owned(),
             Self::Remote(uri) if uri.starts_with("trash:///") => "Trash".to_string(),
-            // Task 7 replaces this with the password-free server display.
-            Self::Remote(uri) => mask_password(uri),
+            Self::Remote(uri) => crate::server::display_uri(uri),
             Self::Trash => "Trash".to_string(),
             Self::Network => "Network".to_string(),
         }
@@ -177,9 +176,6 @@ pub fn build(app: &adw::Application) {
     scrolled.set_vexpand(true);
     scrolled.set_hexpand(true);
 
-    let network_placeholder = gtk::Label::new(Some("Network arrives in Task 7"));
-    network_placeholder.set_vexpand(true);
-
     let grid = super::grid::build_grid(&selection, &menu_state);
     let grid_scrolled = gtk::ScrolledWindow::new();
     grid_scrolled.set_child(Some(&grid));
@@ -191,7 +187,6 @@ pub fn build(app: &adw::Application) {
     stack.set_hexpand(true);
     stack.add_named(&scrolled, Some("list"));
     stack.add_named(&grid_scrolled, Some("grid"));
-    stack.add_named(&network_placeholder, Some("network"));
 
     // Floating selection pill, bottom right of the list.
     let pill_text = gtk::Label::new(None);
@@ -342,6 +337,23 @@ pub fn build(app: &adw::Application) {
     // Pending sidebar bookmark removal, set by right-click.
     let pending_remove: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
+    // Pending server disconnect, set by right-click on a mounted server.
+    let pending_unmount: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+    // Right-click on a mounted server stashes its uri and opens the menu.
+    let server_menu_handler: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)> = {
+        let pending_unmount = Rc::clone(&pending_unmount);
+        Rc::new(
+            move |uri: String, row: gtk::ListBoxRow, rect: gtk::gdk::Rectangle| {
+                *pending_unmount.borrow_mut() = Some(uri);
+                let popover = gtk::PopoverMenu::from_model(Some(&context_menu::server_menu()));
+                popover.set_parent(&row);
+                popover.set_pointing_to(Some(&rect));
+                popover.popup();
+            },
+        )
+    };
+
     // Right-click on a bookmark row stashes its uri and opens the menu.
     let bookmark_menu_handler: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)> = {
         let pending_remove = Rc::clone(&pending_remove);
@@ -375,16 +387,30 @@ pub fn build(app: &adw::Application) {
         new_folder: new_folder.clone(),
         bookmarks: Rc::clone(&bookmarks),
         bookmark_menu: Rc::clone(&bookmark_menu_handler),
+        server_menu: Rc::clone(&server_menu_handler),
         sidebar_cell: Rc::clone(&sidebar_cell),
     };
-    let navigate: Rc<dyn Fn(Location)> = Rc::new({
+    // Mount-aware opener: remotes mount first (idempotent when the
+    // volume is already there), everything else navigates directly.
+    let open: Rc<dyn Fn(Location, bool)> = {
         let ctx = context();
-        move |location: Location| navigate_to(&ctx, location, true)
-    });
-    let go: Rc<dyn Fn(Location)> = Rc::new({
-        let ctx = context();
-        move |location: Location| navigate_to(&ctx, location, false)
-    });
+        let window = window.clone();
+        Rc::new(move |location, record| {
+            if let Location::Remote(uri) = location {
+                open_remote(&ctx, &window, uri, record);
+            } else {
+                navigate_to(&ctx, location, record);
+            }
+        })
+    };
+    let navigate: Rc<dyn Fn(Location)> = {
+        let open = Rc::clone(&open);
+        Rc::new(move |location| open(location, true))
+    };
+    let go: Rc<dyn Fn(Location)> = {
+        let open = Rc::clone(&open);
+        Rc::new(move |location| open(location, false))
+    };
 
     {
         let state = Rc::clone(&state);
@@ -632,6 +658,16 @@ pub fn build(app: &adw::Application) {
 
         let ctx = context();
         let window_clone = window.clone();
+        let disconnect = gio::SimpleAction::new("disconnect-server", None);
+        disconnect.connect_activate(move |_, _| {
+            if let Some(uri) = pending_unmount.borrow().clone() {
+                disconnect_server(&ctx, &window_clone, &uri);
+            }
+        });
+        window.add_action(&disconnect);
+
+        let ctx = context();
+        let window_clone = window.clone();
         new_folder.connect_clicked(move |_| {
             new_folder_flow(&ctx, &window_clone);
         });
@@ -641,6 +677,46 @@ pub fn build(app: &adw::Application) {
         gtk_app.set_accels_for_action("win.trash-selection", &["Delete"]);
         gtk_app.set_accels_for_action("win.new-folder", &["<Control><Shift>n"]);
         gtk_app.set_accels_for_action("win.toggle-folder-bookmark", &["<Control>d"]);
+    }
+
+    // Network page: address entry plus Connect, sharing the opener.
+    {
+        let ctx = context();
+        let window_clone = window.clone();
+        let page = super::network::NetworkPage::new(Rc::new(move |text| {
+            connect_server(&ctx, &window_clone, &text);
+        }));
+        stack.add_named(&page.widget, Some("network"));
+    }
+
+    // Mounted servers pinned to the sidebar bottom, kept live.
+    {
+        sync_servers_now(
+            &sidebar,
+            &server_menu_handler,
+            &Location::Path(crate::places::home_dir()),
+        );
+        let volume_monitor = gio::VolumeMonitor::get();
+        {
+            let sidebar = sidebar.clone();
+            let server_menu = Rc::clone(&server_menu_handler);
+            let state = Rc::clone(&state);
+            volume_monitor.connect_mount_added(move |_, _| {
+                if let Some(current) = state.borrow().current() {
+                    sync_servers_now(&sidebar, &server_menu, &current);
+                }
+            });
+        }
+        {
+            let sidebar = sidebar.clone();
+            let server_menu = Rc::clone(&server_menu_handler);
+            let state = Rc::clone(&state);
+            volume_monitor.connect_mount_removed(move |_, _| {
+                if let Some(current) = state.borrow().current() {
+                    sync_servers_now(&sidebar, &server_menu, &current);
+                }
+            });
+        }
     }
 
     // Open folders on double-click or Enter; files open in the default app.
@@ -713,6 +789,7 @@ struct NavContext {
     new_folder: gtk::Button,
     bookmarks: Rc<RefCell<Option<Vec<crate::bookmarks::Row>>>>,
     bookmark_menu: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
+    server_menu: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
     sidebar_cell: Rc<RefCell<Option<Sidebar>>>,
 }
 
@@ -877,6 +954,7 @@ fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
     });
     if let Some(sidebar) = ctx.sidebar_cell.borrow().as_ref() {
         sidebar.set_active_location(&location);
+        sidebar.highlight_server(&location);
     }
 
     let Some(file) = location.file() else {
@@ -941,23 +1019,6 @@ fn writable_target(ctx: &NavContext) -> Option<(gio::File, Entry)> {
     Some((dir, entry))
 }
 
-/// `sftp://user:secret@host/x` renders as `sftp://user@host/x`.
-/// URIs without user info render unchanged.
-fn mask_password(uri: &str) -> String {
-    let Some((scheme, rest)) = uri.split_once("://") else {
-        return uri.to_string();
-    };
-    let (authority, path) = match rest.split_once('/') {
-        Some((authority, rest)) => (authority, format!("/{rest}")),
-        None => (rest, String::new()),
-    };
-    let Some((userinfo, host)) = authority.rsplit_once('@') else {
-        return uri.to_string();
-    };
-    let user = userinfo.split(':').next().unwrap_or(userinfo);
-    format!("{scheme}://{user}@{host}{path}")
-}
-
 fn sibling_names(ctx: &NavContext) -> Vec<String> {
     ctx.state
         .borrow()
@@ -975,6 +1036,101 @@ fn op_error(what: &str, err: &glib::Error) -> String {
     } else {
         format!("{what}: {cause}")
     }
+}
+
+/// Mount `uri` when needed and enter it. Mounting an already
+/// mounted volume succeeds through the idempotent AlreadyMounted path.
+fn open_remote(ctx: &NavContext, window: &adw::ApplicationWindow, uri: String, record: bool) {
+    let file = gio::File::for_uri(&uri);
+    let operation = gtk::MountOperation::new(Some(window));
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        let mounted = file
+            .mount_enclosing_volume_future(gio::MountMountFlags::empty(), Some(&operation))
+            .await;
+        match mounted {
+            Ok(()) => navigate_to(&ctx, Location::Remote(uri), record),
+            Err(err) if crate::server::is_already_mounted(&err) => {
+                navigate_to(&ctx, Location::Remote(uri), record)
+            }
+            Err(err) if crate::server::is_permission_denied(&err) => {
+                ctx.toasts.add_toast(adw::Toast::new("Permission denied"))
+            }
+            Err(err) => ctx
+                .toasts
+                .add_toast(adw::Toast::new(&op_error("Cannot connect", &err))),
+        }
+    });
+}
+
+/// Connect flow for the network page: validate, mount, enter.
+fn connect_server(ctx: &NavContext, window: &adw::ApplicationWindow, text: &str) {
+    match crate::server::normalize_server_uri(text) {
+        Err(err) => ctx.toasts.add_toast(adw::Toast::new(&err.to_string())),
+        Ok(uri) => open_remote(ctx, window, uri, true),
+    }
+}
+
+/// Mounted non-local volumes as `(name, uri)` pairs.
+fn server_mounts() -> Vec<(String, String)> {
+    gio::VolumeMonitor::get()
+        .mounts()
+        .into_iter()
+        .filter_map(|mount| {
+            let root = mount.default_location();
+            (root.uri_scheme().as_deref() != Some("file"))
+                .then(|| (mount.name().to_string(), root.uri().to_string()))
+        })
+        .collect()
+}
+
+/// Mount whose default location is `uri`, if still mounted.
+fn find_mount(uri: &str) -> Option<gio::Mount> {
+    gio::VolumeMonitor::get()
+        .mounts()
+        .into_iter()
+        .find(|mount| mount.default_location().uri() == uri)
+}
+
+/// Refresh the servers section, highlighting `current`.
+fn sync_servers_now(
+    sidebar: &Sidebar,
+    menu: &Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
+    current: &Location,
+) {
+    sidebar.refresh_servers(&server_mounts(), current, menu);
+}
+
+/// Refresh the servers section from the context.
+fn sync_servers_ctx(ctx: &NavContext) {
+    if let (Some(sidebar), Some(current)) = (
+        ctx.sidebar_cell.borrow().as_ref(),
+        ctx.state.borrow().current(),
+    ) {
+        sync_servers_now(sidebar, &ctx.server_menu, &current);
+    }
+}
+
+/// Unmount `uri` with an operation dialog; the mount-removed signal
+/// refreshes the sidebar.
+fn disconnect_server(ctx: &NavContext, window: &adw::ApplicationWindow, uri: &str) {
+    let Some(mount) = find_mount(uri) else {
+        sync_servers_ctx(ctx);
+        return;
+    };
+    let operation = gtk::MountOperation::new(Some(window));
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        match mount
+            .unmount_with_operation_future(gio::MountUnmountFlags::empty(), Some(&operation))
+            .await
+        {
+            Ok(()) => sync_servers_ctx(&ctx),
+            Err(err) => ctx
+                .toasts
+                .add_toast(adw::Toast::new(&op_error("Cannot disconnect", &err))),
+        }
+    });
 }
 
 /// Reload the current folder, selecting `select_uri` afterwards.

@@ -4,6 +4,7 @@ pub mod cells;
 pub mod context_menu;
 pub mod dialogs;
 pub mod grid;
+pub mod network;
 pub mod pathbar;
 pub mod sidebar;
 pub mod window;
