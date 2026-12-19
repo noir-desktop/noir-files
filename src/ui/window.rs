@@ -514,13 +514,18 @@ pub fn build(app: &adw::Application) {
             }
         });
         window.add_action(&up_action);
-        let controller = gtk::ShortcutController::new();
-        controller.set_scope(gtk::ShortcutScope::Global);
-        controller.add_shortcut(gtk::Shortcut::new(
-            gtk::ShortcutTrigger::parse_string("BackSpace"),
-            Some(gtk::NamedAction::new("win.up")),
-        ));
-        window.add_controller(controller);
+        for view in [
+            list.upcast_ref::<gtk::Widget>(),
+            grid.upcast_ref::<gtk::Widget>(),
+        ] {
+            let controller = gtk::ShortcutController::new();
+            controller.set_scope(gtk::ShortcutScope::Local);
+            controller.add_shortcut(gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string("BackSpace"),
+                Some(gtk::NamedAction::new("win.up")),
+            ));
+            view.add_controller(controller);
+        }
     }
 
     // Sidebar: places navigate, missing bookmarks warn, About toasts.
@@ -1177,6 +1182,7 @@ fn open_remote(ctx: &NavContext, window: &adw::ApplicationWindow, uri: String, r
             Err(err) if crate::server::is_already_mounted(&err) => {
                 navigate_to(&ctx, Location::Remote(uri), record)
             }
+            Err(err) if crate::server::is_cancelled(&err) => {}
             Err(err) if crate::server::is_permission_denied(&err) => {
                 ctx.toasts.add_toast(adw::Toast::new("Permission denied"))
             }
@@ -1250,6 +1256,7 @@ fn disconnect_server(ctx: &NavContext, window: &adw::ApplicationWindow, uri: &st
             .await
         {
             Ok(()) => sync_servers_ctx(&ctx),
+            Err(err) if crate::server::is_cancelled(&err) => {}
             Err(err) => ctx
                 .toasts
                 .add_toast(adw::Toast::new(&op_error("Cannot disconnect", &err))),
@@ -1388,8 +1395,7 @@ fn copy_move_flow(ctx: &NavContext, window: &adw::ApplicationWindow, is_move: bo
             let (op, _progress) = source.move_future(&target, flags, glib::Priority::DEFAULT);
             op.await
         } else {
-            let (op, _progress) = source.copy_future(&target, flags, glib::Priority::DEFAULT);
-            op.await
+            copy_recursive(source, target.clone(), entry.is_dir).await
         };
         let what = if is_move {
             "Cannot move"
@@ -1404,6 +1410,49 @@ fn copy_move_flow(ctx: &NavContext, window: &adw::ApplicationWindow, is_move: bo
             Err(err) => ctx.toasts.add_toast(adw::Toast::new(&op_error(what, &err))),
         }
     });
+}
+
+/// Copy a file or directory recursively using GIO async calls.
+fn copy_recursive(
+    source: gio::File,
+    target: gio::File,
+    is_dir: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), glib::Error>>>> {
+    Box::pin(async move {
+        if !is_dir {
+            let (op, _progress) = source.copy_future(
+                &target,
+                gio::FileCopyFlags::empty(),
+                glib::Priority::DEFAULT,
+            );
+            return op.await;
+        }
+        target
+            .make_directory_future(glib::Priority::DEFAULT)
+            .await?;
+        let enumerator = source
+            .enumerate_children_future(
+                "standard::name,standard::type",
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                glib::Priority::DEFAULT,
+            )
+            .await?;
+        loop {
+            let infos = enumerator
+                .next_files_future(100, glib::Priority::DEFAULT)
+                .await?;
+            if infos.is_empty() {
+                break;
+            }
+            for info in infos {
+                let child_src = enumerator.child(&info);
+                let child_dst = target.child(info.name());
+                let child_is_dir = info.file_type() == gio::FileType::Directory;
+                copy_recursive(child_src, child_dst, child_is_dir).await?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Move the selected item to the Trash after confirmation.
