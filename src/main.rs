@@ -3,6 +3,7 @@
 mod bookmarks;
 mod fsmodel;
 mod history;
+mod monitor;
 mod ops;
 mod places;
 mod server;

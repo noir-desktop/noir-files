@@ -337,6 +337,10 @@ pub fn build(app: &adw::Application) {
     // Pending sidebar bookmark removal, set by right-click.
     let pending_remove: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
+    // Shared directory monitor and reload debounce, replaced per folder.
+    let monitor: Rc<RefCell<Option<gio::FileMonitor>>> = Rc::new(RefCell::new(None));
+    let debounce: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+
     // Pending server disconnect, set by right-click on a mounted server.
     let pending_unmount: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
@@ -388,6 +392,8 @@ pub fn build(app: &adw::Application) {
         bookmarks: Rc::clone(&bookmarks),
         bookmark_menu: Rc::clone(&bookmark_menu_handler),
         server_menu: Rc::clone(&server_menu_handler),
+        monitor: Rc::clone(&monitor),
+        debounce: Rc::clone(&debounce),
         sidebar_cell: Rc::clone(&sidebar_cell),
     };
     // Mount-aware opener: remotes mount first (idempotent when the
@@ -529,18 +535,33 @@ pub fn build(app: &adw::Application) {
     sidebar.attach_bookmark_menu(Rc::clone(&bookmark_menu_handler));
 
     // Reload the sidebar when the bookmarks file changes outside the app.
-    {
-        let file = gio::File::for_path(crate::bookmarks::file_path());
-        if let Ok(monitor) = file.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
-        {
-            // The callback owns a clone, keeping the monitor alive.
-            let watched = monitor.clone();
+    // The parent directory is watched because atomic saves (temp file
+    // plus rename) replace the file itself.
+    let _bookmark_monitor = {
+        let path = crate::bookmarks::file_path();
+        let parent = path
+            .parent()
+            .map(gio::File::for_path)
+            .unwrap_or_else(|| gio::File::for_path(crate::bookmarks::file_path()));
+        let monitor = parent
+            .monitor_directory(
+                gio::FileMonitorFlags::WATCH_MOVES,
+                None::<&gio::Cancellable>,
+            )
+            .ok();
+        if let Some(monitor) = monitor.as_ref() {
             let bookmarks = Rc::clone(&bookmarks);
             let sidebar_cell = Rc::clone(&sidebar_cell);
             let state = Rc::clone(&state);
             let bookmark_menu_handler = Rc::clone(&bookmark_menu_handler);
-            monitor.connect_changed(move |_, _, _, _| {
-                let _ = &watched;
+            monitor.connect_changed(move |_, child, _, event| {
+                let name = child
+                    .basename()
+                    .and_then(|base| base.to_str().map(str::to_string))
+                    .unwrap_or_default();
+                if !crate::monitor::is_bookmark_event(&name, event) {
+                    return;
+                }
                 if let Ok(rows) = crate::bookmarks::load() {
                     *bookmarks.borrow_mut() = Some(rows);
                     let current = state.borrow().current();
@@ -552,7 +573,8 @@ pub fn build(app: &adw::Application) {
                 }
             });
         }
-    }
+        monitor
+    };
     split.set_content(Some(&main_pane));
 
     // File operations: menu items and their shortcuts share actions.
@@ -790,6 +812,8 @@ struct NavContext {
     bookmarks: Rc<RefCell<Option<Vec<crate::bookmarks::Row>>>>,
     bookmark_menu: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
     server_menu: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
+    monitor: Rc<RefCell<Option<gio::FileMonitor>>>,
+    debounce: Rc<RefCell<Option<glib::SourceId>>>,
     sidebar_cell: Rc<RefCell<Option<Sidebar>>>,
 }
 
@@ -963,6 +987,7 @@ fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
     };
     let page = ctx.state.borrow().files_page().to_string();
     ctx.stack.set_visible_child_name(&page);
+    setup_monitor(ctx, &file);
 
     let ctx = ctx.clone();
     glib::spawn_future_local(async move {
@@ -980,6 +1005,89 @@ fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
             }
         }
     });
+}
+
+/// Watch `file` for external changes. Any previous monitor and
+/// pending reload are dropped, so only the current folder reloads.
+fn setup_monitor(ctx: &NavContext, file: &gio::File) {
+    ctx.monitor.borrow_mut().take();
+    if let Some(id) = ctx.debounce.borrow_mut().take() {
+        id.remove();
+    }
+    let watched = file.uri().to_string();
+    let Ok(monitor) = file.monitor_directory(
+        gio::FileMonitorFlags::WATCH_MOVES,
+        None::<&gio::Cancellable>,
+    ) else {
+        return;
+    };
+    let event_ctx = ctx.clone();
+    monitor.connect_changed(move |_, _, _, event| {
+        if crate::monitor::is_interesting(event) {
+            schedule_reload(&event_ctx, &watched);
+        }
+    });
+    *ctx.monitor.borrow_mut() = Some(monitor);
+}
+
+/// Reload the current folder 150 ms after the last event. The timer
+/// restarts on every event, and the selection is restored when the
+/// file is still there. Stale events from a previous folder are skipped.
+fn schedule_reload(ctx: &NavContext, watched: &str) {
+    if let Some(id) = ctx.debounce.borrow_mut().take() {
+        id.remove();
+    }
+    let timer_ctx = ctx.clone();
+    let watched = watched.to_string();
+    let id = glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+        let _ = timer_ctx.debounce.borrow_mut().take();
+        let ctx = timer_ctx.clone();
+        glib::spawn_future_local(async move {
+            let current = ctx.state.borrow().current();
+            let Some(location) = current else { return };
+            if location_uri(&location).as_deref() != Some(watched.as_str()) {
+                return;
+            }
+            let Some(file) = location.file() else { return };
+            let keep = selected_entry_ctx(&ctx).map(|entry| entry.uri);
+            match read_dir(&file).await {
+                Ok(entries) => {
+                    ctx.state.borrow_mut().entries = entries;
+                    refill_visible(&ctx);
+                    if let Some(uri) = keep {
+                        let position = {
+                            let state = ctx.state.borrow();
+                            visible_entries(&state)
+                                .iter()
+                                .position(|entry| entry.uri == uri)
+                        };
+                        if let Some(pos) = position {
+                            ctx.selection.set_selected(pos as u32);
+                        }
+                    }
+                }
+                // The folder is gone: climb to the parent with a toast.
+                Err(_) => {
+                    let parent = file.parent().and_then(|dir| dir.path()).map(Location::Path);
+                    match parent {
+                        Some(destination) => {
+                            ctx.toasts
+                                .add_toast(adw::Toast::new("Folder no longer exists"));
+                            navigate_to(&ctx, destination, true);
+                        }
+                        None => {
+                            ctx.state.borrow_mut().entries.clear();
+                            ctx.store.remove_all();
+                            ctx.empty.set_visible(false);
+                            ctx.toasts
+                                .add_toast(adw::Toast::new("Cannot read this folder"));
+                        }
+                    }
+                }
+            }
+        });
+    });
+    *ctx.debounce.borrow_mut() = Some(id);
 }
 
 fn copy_text(toasts: &adw::ToastOverlay, text: &str) {
