@@ -278,7 +278,6 @@ pub fn build(app: &adw::Application) {
     search_button.set_size_request(28, 28);
     search_button.set_valign(gtk::Align::Center);
     search_button.set_tooltip_text(Some("Filter (Ctrl+F)"));
-    search_button.set_action_name(Some("win.focus-filter"));
 
     // Live filter: replaces the path bar in the header while searching
     // (Ctrl+F), like Nautilus. It is hidden otherwise.
@@ -332,6 +331,30 @@ pub fn build(app: &adw::Application) {
             // A navigation clears the text while the entry has no focus.
             if entry.text().is_empty() && !filter_focus.contains_focus() {
                 title_stack.set_visible_child_name("path");
+            }
+        });
+    }
+
+    // The search button is a toggle: a lupa opens the filter, an X closes it.
+    {
+        let title_stack = title_stack.clone();
+        search_button.connect_clicked(move |button| {
+            let searching = title_stack.visible_child_name().as_deref() == Some("search");
+            let action = if searching {
+                "win.clear-filter"
+            } else {
+                "win.focus-filter"
+            };
+            let _ = button.activate_action(action, None);
+        });
+        let search_button = search_button.clone();
+        title_stack.connect_visible_child_name_notify(move |stack| {
+            if stack.visible_child_name().as_deref() == Some("search") {
+                search_button.set_icon_name("window-close-symbolic");
+                search_button.set_tooltip_text(Some("Close filter (Esc)"));
+            } else {
+                search_button.set_icon_name("system-search-symbolic");
+                search_button.set_tooltip_text(Some("Filter (Ctrl+F)"));
             }
         });
     }
