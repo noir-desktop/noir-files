@@ -16,8 +16,6 @@ pub struct Entry {
     pub child_count: u64,
     /// Modification time, unix seconds.
     pub modified: i64,
-    /// Themed icon name (`folder`, `text-x-generic`, ...).
-    pub icon_name: String,
 }
 
 impl Entry {
@@ -31,7 +29,6 @@ impl Entry {
             size_bytes,
             child_count: 0,
             modified,
-            icon_name: "text-x-generic".to_string(),
         }
     }
 
@@ -45,7 +42,6 @@ impl Entry {
             size_bytes: 0,
             child_count,
             modified,
-            icon_name: "folder".to_string(),
         }
     }
 
@@ -122,38 +118,6 @@ pub fn filter_entries<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
         .iter()
         .filter(|e| e.name.to_lowercase().contains(&needle))
         .collect()
-}
-
-/// Themed icon name for a GIO file icon, falling back by entry kind.
-/// `GIcon::to_string` serializes (`. GThemedIcon folder ...`), which is
-/// not a theme name, so themed icons are read through `names()`.
-pub fn icon_name_for(icon: Option<gio::Icon>, is_dir: bool) -> String {
-    use gio::prelude::*;
-    let fallback = if is_dir { "folder" } else { "text-x-generic" };
-    let mut current = match icon {
-        Some(icon) => icon,
-        None => return fallback.to_string(),
-    };
-    loop {
-        if let Ok(themed) = current.clone().downcast::<gio::ThemedIcon>() {
-            return themed
-                .names()
-                .into_iter()
-                .next()
-                .map(|name| name.to_string())
-                .unwrap_or_else(|| fallback.to_string());
-        }
-        // Unwrap emblem overlays (symlinks) and try the inner icon.
-        let inner: Option<gio::Icon> = current
-            .clone()
-            .downcast::<gio::EmblemedIcon>()
-            .ok()
-            .map(|emblemed| emblemed.property("gicon"));
-        match inner {
-            Some(next) => current = next,
-            None => return fallback.to_string(),
-        }
-    }
 }
 
 /// `9:05 AM` from unix seconds (time-of-day on the caller's timeline).
@@ -297,36 +261,6 @@ mod tests {
         assert_eq!(names, vec!["README.md", "readme-backup.md"]);
         assert_eq!(filter_entries(&entries, "").len(), 3);
         assert!(filter_entries(&entries, "zzz").is_empty());
-    }
-
-    #[test]
-    fn themed_icon_uses_its_first_name() {
-        use gio::prelude::*;
-        let icon = gio::ThemedIcon::from_names(&["folder", "inode-directory"]);
-        assert_eq!(icon_name_for(Some(icon.upcast()), true), "folder");
-    }
-
-    #[test]
-    fn emblemed_icon_unwraps_to_the_inner_themed_name() {
-        use gio::prelude::*;
-        let inner = gio::ThemedIcon::new("text-x-generic");
-        let emblem = gio::Emblem::new(&gio::ThemedIcon::new("emblem-symbolic"));
-        let icon = gio::EmblemedIcon::new(&inner, Some(&emblem));
-        assert_eq!(icon_name_for(Some(icon.upcast()), false), "text-x-generic");
-    }
-
-    #[test]
-    fn unknown_and_missing_icons_fall_back_by_kind() {
-        use gio::prelude::*;
-        let file_icon = gio::FileIcon::new(&gio::File::for_path("/tmp/probe"));
-        assert_eq!(
-            icon_name_for(Some(file_icon.upcast()), false),
-            "text-x-generic"
-        );
-        let file_icon = gio::FileIcon::new(&gio::File::for_path("/tmp/probe"));
-        assert_eq!(icon_name_for(Some(file_icon.upcast()), true), "folder");
-        assert_eq!(icon_name_for(None, true), "folder");
-        assert_eq!(icon_name_for(None, false), "text-x-generic");
     }
 
     #[test]

@@ -450,6 +450,7 @@ dependencies = [
 name = "noir-files"
 version = "0.1.0"
 dependencies = [
+ "gdk-pixbuf",
  "gio",
  "glib",
  "gtk4",

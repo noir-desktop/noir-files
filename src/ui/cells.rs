@@ -1,23 +1,30 @@
 //! Shared file-cell builders for the list and grid item factories.
+//! Icons are Paper Lucide outlines from a shared `IconSet`, swapped
+//! between the normal and selected tones with the selection.
 
 use gtk::prelude::*;
 use gtk4 as gtk;
 
 use crate::fsmodel::Entry;
+use crate::icons::{IconSet, icon_for};
 
 /// File name as shown in both views.
 pub fn display_name(entry: &Entry) -> &str {
     &entry.name
 }
 
-/// Apply an entry's themed icon to a cell image (pixel size is set once
-/// in the factory setup).
-pub fn set_cell_icon(icon: &gtk::Image, entry: &Entry) {
-    icon.set_icon_name(Some(&entry.icon_name));
+/// Paint an entry's Paper glyph at the view size, normal tone.
+pub fn set_cell_icon(icon: &gtk::Image, entry: &Entry, icons: &IconSet, size: i32) {
+    icon.set_paintable(
+        icons
+            .paintable(icon_for(entry.is_dir, &entry.name), size, false)
+            .as_ref(),
+    );
+    icon.set_pixel_size(size);
 }
 
-/// Toggle the selected styling on a cell and its label.
-pub fn sync_selected(cell: &gtk::Box, label: &gtk::Label, selected: bool) {
+/// Toggle the selected styling on an icon-less text cell and its label.
+pub fn sync_text_selected(cell: &gtk::Box, label: &gtk::Label, selected: bool) {
     if selected {
         cell.add_css_class("selected");
         label.add_css_class("selected");
@@ -25,4 +32,29 @@ pub fn sync_selected(cell: &gtk::Box, label: &gtk::Label, selected: bool) {
         cell.remove_css_class("selected");
         label.remove_css_class("selected");
     }
+}
+
+/// Toggle the selected styling on a cell, its label and its icon.
+pub fn sync_selected(
+    cell: &gtk::Box,
+    label: &gtk::Label,
+    icon: &gtk::Image,
+    entry: &Entry,
+    icons: &IconSet,
+    size: i32,
+    selected: bool,
+) {
+    sync_text_selected(cell, label, selected);
+    icon.set_paintable(
+        icons
+            .paintable(icon_for(entry.is_dir, &entry.name), size, selected)
+            .as_ref(),
+    );
+}
+
+/// Entry for a factory item, if it carries one.
+pub fn item_entry(item: &gtk::ListItem) -> Option<Entry> {
+    item.item()
+        .and_downcast::<glib::BoxedAnyObject>()
+        .map(|obj| obj.borrow::<Entry>().clone())
 }

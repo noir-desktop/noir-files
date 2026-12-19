@@ -12,7 +12,7 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use super::STYLE;
-use super::cells::{display_name, set_cell_icon, sync_selected};
+use super::cells::{display_name, item_entry, set_cell_icon, sync_selected, sync_text_selected};
 use super::context_menu;
 use super::dialogs;
 use super::pathbar::PathBar;
@@ -170,13 +170,14 @@ pub fn build(app: &adw::Application) {
         })
     };
 
-    let list = build_column_view(&selection, &menu_state);
+    let icons = Rc::new(crate::icons::IconSet::load());
+    let list = build_column_view(&selection, &menu_state, &icons);
     let scrolled = gtk::ScrolledWindow::new();
     scrolled.set_child(Some(&list));
     scrolled.set_vexpand(true);
     scrolled.set_hexpand(true);
 
-    let grid = super::grid::build_grid(&selection, &menu_state);
+    let grid = super::grid::build_grid(&selection, &menu_state, &icons);
     let grid_scrolled = gtk::ScrolledWindow::new();
     grid_scrolled.set_child(Some(&grid));
     grid_scrolled.set_vexpand(true);
@@ -1459,19 +1460,16 @@ async fn read_dir(dir: &gio::File) -> Result<Vec<Entry>, glib::Error> {
 fn entry_from_info(enumerator: &gio::FileEnumerator, info: &gio::FileInfo) -> Entry {
     let name = info.name().to_string_lossy().into_owned();
     let uri = enumerator.child(info).uri().to_string();
-    let is_dir = info.file_type() == gio::FileType::Directory;
-    let icon_name = crate::fsmodel::icon_name_for(info.icon(), is_dir);
     Entry {
         name,
         uri,
-        is_dir,
+        is_dir: info.file_type() == gio::FileType::Directory,
         size_bytes: info.size().max(0) as u64,
         child_count: 0,
         modified: info
             .modification_date_time()
             .map(|dt| dt.to_unix())
             .unwrap_or(0),
-        icon_name,
     }
 }
 
@@ -1519,18 +1517,19 @@ fn now_unix() -> i64 {
 fn build_column_view(
     selection: &gtk::SingleSelection,
     menu_state: &Rc<dyn Fn() -> Option<context_menu::MenuState>>,
+    icons: &Rc<crate::icons::IconSet>,
 ) -> gtk::ColumnView {
     let view = gtk::ColumnView::new(Some(selection.clone()));
 
     let name_factory = gtk::SignalListItemFactory::new();
     let name_selection = selection.clone();
     let name_menu = Rc::clone(menu_state);
+    let setup_icons = Rc::clone(icons);
     name_factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("list item");
         let cell = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         cell.add_css_class("file-cell");
         let icon = gtk::Image::new();
-        icon.set_pixel_size(16);
         let label = gtk::Label::new(None);
         label.add_css_class("file-name");
         label.set_xalign(0.0);
@@ -1542,13 +1541,29 @@ fn build_column_view(
         context_menu::attach_row_menu(&cell, item, &name_selection, &name_menu);
         let weak_cell = glib::clone::Downgrade::downgrade(&cell);
         let weak_label = glib::clone::Downgrade::downgrade(&label);
+        let weak_icon = glib::clone::Downgrade::downgrade(&icon);
+        let notify_icons = Rc::clone(&setup_icons);
         item.connect_selected_notify(move |item| {
-            if let (Some(cell), Some(label)) = (weak_cell.upgrade(), weak_label.upgrade()) {
-                sync_selected(&cell, &label, item.is_selected());
+            if let (Some(cell), Some(label), Some(icon)) = (
+                weak_cell.upgrade(),
+                weak_label.upgrade(),
+                weak_icon.upgrade(),
+            ) && let Some(entry) = item_entry(item)
+            {
+                sync_selected(
+                    &cell,
+                    &label,
+                    &icon,
+                    &entry,
+                    &notify_icons,
+                    16,
+                    item.is_selected(),
+                );
             }
         });
     });
-    name_factory.connect_bind(|_, obj| {
+    let bind_icons = Rc::clone(icons);
+    name_factory.connect_bind(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("list item");
         let entry = item
             .item()
@@ -1564,9 +1579,17 @@ fn build_column_view(
             .last_child()
             .and_downcast::<gtk::Label>()
             .expect("label");
-        set_cell_icon(&icon, &entry);
+        set_cell_icon(&icon, &entry, &bind_icons, 16);
         label.set_text(display_name(&entry));
-        sync_selected(&cell, &label, item.is_selected());
+        sync_selected(
+            &cell,
+            &label,
+            &icon,
+            &entry,
+            &bind_icons,
+            16,
+            item.is_selected(),
+        );
     });
     let name_column = gtk::ColumnViewColumn::new(Some("Name ▾"), Some(name_factory));
     name_column.set_expand(true);
@@ -1621,7 +1644,7 @@ fn text_factory(
         let weak_label = glib::clone::Downgrade::downgrade(&label);
         item.connect_selected_notify(move |item| {
             if let (Some(cell), Some(label)) = (weak_cell.upgrade(), weak_label.upgrade()) {
-                sync_selected(&cell, &label, item.is_selected());
+                sync_text_selected(&cell, &label, item.is_selected());
             }
         });
     });
@@ -1645,7 +1668,7 @@ fn text_factory(
             }
         };
         label.set_text(&text);
-        sync_selected(&cell, &label, item.is_selected());
+        sync_text_selected(&cell, &label, item.is_selected());
     });
     factory
 }

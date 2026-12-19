@@ -30,6 +30,13 @@ cargo run
 `gtk4`, `libadwaita`, `gvfs` with the `sftp` and `smb` backends for the
 Network page (`sftp://` and `smb://` servers mount through GVfs).
 
+## Icons
+
+Files and folders render the Paper's Lucide outlines (`assets/icons/`,
+copies of the `noir-ui` set plus a code-file glyph drawn in the same
+construction): gray (`#A1A1AA`) normally, amber (`#F5A623`) when selected.
+Grid cells use 48 px, list rows 16 px.
+
 ## Bookmarks
 
 The sidebar reads and writes the standard GTK bookmarks file at

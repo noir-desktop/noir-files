@@ -6,27 +6,28 @@ use glib::BoxedAnyObject;
 use gtk::prelude::*;
 use gtk4 as gtk;
 
-use super::cells::{display_name, set_cell_icon, sync_selected};
+use super::cells::{display_name, item_entry, set_cell_icon, sync_selected};
 use super::context_menu;
 use crate::fsmodel::Entry;
+use crate::icons::IconSet;
 
 /// Grid view over the same `SingleSelection` as the list: same model,
 /// same filter, same selection, no reload when switching views.
 pub fn build_grid(
     selection: &gtk::SingleSelection,
     menu_state: &Rc<dyn Fn() -> Option<context_menu::MenuState>>,
+    icons: &Rc<IconSet>,
 ) -> gtk::GridView {
     let factory = gtk::SignalListItemFactory::new();
     let grid_selection = selection.clone();
     let grid_menu = Rc::clone(menu_state);
+    let setup_icons = Rc::clone(icons);
     factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("grid item");
         let cell = gtk::Box::new(gtk::Orientation::Vertical, 6);
         cell.add_css_class("grid-cell");
         cell.set_size_request(96, -1);
         let icon = gtk::Image::new();
-        icon.set_pixel_size(48);
-        icon.set_halign(gtk::Align::Center);
         let label = gtk::Label::new(None);
         label.add_css_class("grid-label");
         label.set_halign(gtk::Align::Center);
@@ -40,13 +41,29 @@ pub fn build_grid(
         context_menu::attach_row_menu(&cell, item, &grid_selection, &grid_menu);
         let weak_cell = glib::clone::Downgrade::downgrade(&cell);
         let weak_label = glib::clone::Downgrade::downgrade(&label);
+        let weak_icon = glib::clone::Downgrade::downgrade(&icon);
+        let notify_icons = Rc::clone(&setup_icons);
         item.connect_selected_notify(move |item| {
-            if let (Some(cell), Some(label)) = (weak_cell.upgrade(), weak_label.upgrade()) {
-                sync_selected(&cell, &label, item.is_selected());
+            if let (Some(cell), Some(label), Some(icon)) = (
+                weak_cell.upgrade(),
+                weak_label.upgrade(),
+                weak_icon.upgrade(),
+            ) && let Some(entry) = item_entry(item)
+            {
+                sync_selected(
+                    &cell,
+                    &label,
+                    &icon,
+                    &entry,
+                    &notify_icons,
+                    48,
+                    item.is_selected(),
+                );
             }
         });
     });
-    factory.connect_bind(|_, obj| {
+    let bind_icons = Rc::clone(icons);
+    factory.connect_bind(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("grid item");
         let entry = item
             .item()
@@ -62,9 +79,17 @@ pub fn build_grid(
             .last_child()
             .and_downcast::<gtk::Label>()
             .expect("label");
-        set_cell_icon(&icon, &entry);
+        set_cell_icon(&icon, &entry, &bind_icons, 48);
         label.set_text(display_name(&entry));
-        sync_selected(&cell, &label, item.is_selected());
+        sync_selected(
+            &cell,
+            &label,
+            &icon,
+            &entry,
+            &bind_icons,
+            48,
+            item.is_selected(),
+        );
     });
     gtk::GridView::new(Some(selection.clone()), Some(factory))
 }
