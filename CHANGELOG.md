@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.0](https://github.com/noir-desktop/noir-files/compare/v0.6.0...v0.7.0) (2026-12-19)
+
+
+### Features
+
+* **ops:** add clipboard, undo stack and drop decision modules ([8bedd6b](https://github.com/noir-desktop/noir-files/commit/8bedd6b80864f1621c2e1349d9ef752c79e02aff))
+* **ops:** add paste, undo and drag and drop to the file views ([288a3be](https://github.com/noir-desktop/noir-files/commit/288a3beb8495e20374118846a4a734793cdb22ff))
+
 ## [0.6.0](https://github.com/noir-desktop/noir-files/compare/v0.5.0...v0.6.0) (2026-12-19)
 
 
