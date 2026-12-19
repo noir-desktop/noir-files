@@ -23,7 +23,7 @@ impl Place {
             Self::Home => "Home".to_string(),
             Self::Network => "Network".to_string(),
             Self::Trash => "Trash".to_string(),
-            Self::Dir(path) => dir_label(path),
+            Self::Dir(path) => crate::places::dir_label(path),
         }
     }
 
@@ -38,30 +38,16 @@ impl Place {
     }
 }
 
-/// `~/hub` for folders under Home, the folder name outside of it.
-fn dir_label(path: &std::path::Path) -> String {
-    let home = glib::home_dir();
-    match path.strip_prefix(&home) {
-        Ok(rest) if rest.as_os_str().is_empty() => "Home".to_string(),
-        Ok(rest) => format!("~/{}", rest.to_string_lossy()),
-        Err(_) => path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string_lossy().into_owned()),
-    }
-}
-
 /// Special folders that exist on disk: Desktop, Documents, Downloads, ...
-pub fn existing_special_dirs() -> Vec<PathBuf> {
-    use glib::UserDirectory::{Desktop, Documents, Downloads, Music, Pictures, Videos};
-    [Desktop, Documents, Downloads, Music, Pictures, Videos]
+fn existing_special_dirs() -> Vec<PathBuf> {
+    crate::places::special_dirs()
         .into_iter()
-        .filter_map(glib::user_special_dir)
-        .filter(|p| p.is_dir())
+        .map(|dir| dir.path)
         .collect()
 }
 
 /// Sidebar widget plus programmatic selection.
+#[derive(Clone)]
 pub struct Sidebar {
     /// Root widget to pack into the window.
     pub widget: gtk::Box,

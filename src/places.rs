@@ -1,0 +1,146 @@
+//! Well-known places: Home, special dirs and breadcrumbs. No widgets here.
+
+use std::path::{Path, PathBuf};
+
+/// A labeled local folder for the sidebar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpecialDir {
+    /// `~/Documents` style label, or the folder name outside Home.
+    pub label: String,
+    /// Absolute path.
+    pub path: PathBuf,
+}
+
+/// Home directory.
+pub fn home_dir() -> PathBuf {
+    glib::home_dir()
+}
+
+/// Special folders that exist on disk: Desktop, Documents, Downloads, ...
+pub fn special_dirs() -> Vec<SpecialDir> {
+    use glib::UserDirectory::{Desktop, Documents, Downloads, Music, Pictures, Videos};
+    [Desktop, Documents, Downloads, Music, Pictures, Videos]
+        .into_iter()
+        .filter_map(glib::user_special_dir)
+        .filter(|path| path.is_dir())
+        .map(|path| SpecialDir {
+            label: dir_label(&path),
+            path,
+        })
+        .collect()
+}
+
+/// `~/hub` for folders under Home, the folder name outside of it.
+pub fn dir_label(path: &Path) -> String {
+    let home = home_dir();
+    match path.strip_prefix(&home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "Home".to_string(),
+        Ok(rest) => format!("~/{}", rest.to_string_lossy()),
+        Err(_) => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+    }
+}
+
+/// Segments with their accumulated paths for the clickable path bar.
+/// `/home/user/a/b` becomes Home, a, b; `/` gives just the root.
+pub fn breadcrumb(path: &Path) -> Vec<(String, PathBuf)> {
+    let home = home_dir();
+    if let Ok(rest) = path.strip_prefix(&home) {
+        let mut crumbs = vec![("Home".to_string(), home.clone())];
+        let mut accumulated = home;
+        for component in rest.components().filter_map(|c| match c {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        }) {
+            accumulated.push(component);
+            crumbs.push((
+                component.to_string_lossy().into_owned(),
+                accumulated.clone(),
+            ));
+        }
+        return crumbs;
+    }
+    let mut crumbs = Vec::new();
+    let mut accumulated = PathBuf::from("/");
+    crumbs.push(("/".to_string(), accumulated.clone()));
+    for component in path.components().filter_map(|c| match c {
+        std::path::Component::Normal(name) => Some(name),
+        _ => None,
+    }) {
+        accumulated.push(component);
+        crumbs.push((
+            component.to_string_lossy().into_owned(),
+            accumulated.clone(),
+        ));
+    }
+    crumbs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_is_a_real_directory() {
+        assert!(home_dir().is_dir());
+    }
+
+    #[test]
+    fn special_dirs_exist_and_carry_labels() {
+        for dir in special_dirs() {
+            assert!(dir.path.is_dir(), "{} is missing", dir.path.display());
+            assert!(!dir.label.is_empty());
+            if let Ok(rest) = dir.path.strip_prefix(home_dir()) {
+                assert!(
+                    dir.label.starts_with("~/") || rest.as_os_str().is_empty(),
+                    "unexpected label {}",
+                    dir.label
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dir_label_collapses_home() {
+        let home = home_dir();
+        assert_eq!(dir_label(&home), "Home");
+        assert_eq!(dir_label(&home.join("hub")), "~/hub");
+        assert_eq!(dir_label(Path::new("/tmp")), "tmp");
+    }
+
+    #[test]
+    fn breadcrumb_accumulates_paths() {
+        let home = home_dir();
+        let crumbs = breadcrumb(&home.join("a").join("b"));
+        assert_eq!(
+            crumbs,
+            vec![
+                ("Home".to_string(), home.clone()),
+                ("a".to_string(), home.join("a")),
+                ("b".to_string(), home.join("a").join("b")),
+            ]
+        );
+    }
+
+    #[test]
+    fn breadcrumb_of_root_is_just_the_root() {
+        assert_eq!(
+            breadcrumb(Path::new("/")),
+            vec![("/".to_string(), PathBuf::from("/"))]
+        );
+    }
+
+    #[test]
+    fn breadcrumb_outside_home_starts_at_root() {
+        assert_eq!(
+            breadcrumb(Path::new("/tmp/x")),
+            vec![
+                ("/".to_string(), PathBuf::from("/")),
+                ("tmp".to_string(), PathBuf::from("/tmp")),
+                ("x".to_string(), PathBuf::from("/tmp/x")),
+            ]
+        );
+    }
+}

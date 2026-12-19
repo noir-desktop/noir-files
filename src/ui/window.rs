@@ -12,8 +12,10 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use super::STYLE;
+use super::pathbar::PathBar;
 use super::sidebar::{Place, Sidebar};
 use crate::fsmodel::{self, Entry};
+use crate::history::History;
 
 /// Where the main pane points.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,18 +35,34 @@ impl Location {
         }
     }
 
-    fn title(&self) -> String {
+    pub(crate) fn title(&self) -> String {
         match self {
             Self::Path(path) => path.to_string_lossy().into_owned(),
             Self::Trash => "Trash".to_string(),
             Self::Network => "Network".to_string(),
         }
     }
+
+    /// Parent folder for Backspace. Trash and Network stay put.
+    fn parent_location(&self) -> Option<Location> {
+        match self {
+            Self::Path(path) => path
+                .parent()
+                .map(|parent| Location::Path(parent.to_path_buf())),
+            Self::Trash | Self::Network => None,
+        }
+    }
 }
 
 struct State {
-    location: Location,
+    history: History<Location>,
     entries: Vec<Entry>,
+}
+
+impl State {
+    fn current(&self) -> Option<Location> {
+        self.history.current().cloned()
+    }
 }
 
 const ATTRS: &str = "standard::name,standard::type,standard::size,time::modified,standard::icon";
@@ -76,7 +94,7 @@ pub fn build(app: &adw::Application) {
     toasts.set_child(Some(&split));
 
     let state = Rc::new(RefCell::new(State {
-        location: Location::Path(glib::home_dir()),
+        history: History::new(),
         entries: Vec::new(),
     }));
 
@@ -101,22 +119,18 @@ pub fn build(app: &adw::Application) {
     stack.add_named(&network_placeholder, Some("network"));
 
     let back = gtk::Button::from_icon_name("go-previous-symbolic");
-    back.set_tooltip_text(Some("Back (Task 2)"));
+    back.set_tooltip_text(Some("Back"));
     back.set_sensitive(false);
     let forward = gtk::Button::from_icon_name("go-next-symbolic");
-    forward.set_tooltip_text(Some("Forward (Task 2)"));
+    forward.set_tooltip_text(Some("Forward"));
     forward.set_sensitive(false);
 
-    let path_label = gtk::Label::new(None);
-    path_label.set_xalign(0.0);
-    path_label.set_hexpand(true);
-    path_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-    let pathbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    pathbar.add_css_class("pathbar");
-    pathbar.set_hexpand(true);
-    let home_icon = gtk::Image::from_icon_name("go-home-symbolic");
-    pathbar.append(&home_icon);
-    pathbar.append(&path_label);
+    let pathbar = PathBar::new({
+        let toasts = toasts.clone();
+        Rc::new(move |text: String| {
+            copy_text(&toasts, &text);
+        })
+    });
 
     let new_folder = gtk::Button::from_icon_name("folder-new-symbolic");
     new_folder.set_tooltip_text(Some("New folder (Task 5)"));
@@ -127,7 +141,7 @@ pub fn build(app: &adw::Application) {
     header.set_size_request(-1, 48);
     header.append(&back);
     header.append(&forward);
-    header.append(&pathbar);
+    header.append(&pathbar.widget);
     header.append(&new_folder);
 
     let main_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -135,24 +149,75 @@ pub fn build(app: &adw::Application) {
     main_pane.append(&header);
     main_pane.append(&stack);
 
-    // Shared navigation callback used by the sidebar and row activation.
-    let navigate = Rc::new({
-        let state = Rc::clone(&state);
-        let store = store.clone();
-        let stack = stack.clone();
-        let path_label = path_label.clone();
-        let toasts = toasts.clone();
-        move |location: Location| {
-            navigate_to(
-                Rc::clone(&state),
-                store.clone(),
-                toasts.clone(),
-                &path_label,
-                &stack,
-                location,
-            );
-        }
+    // Sidebar handle shared with the navigate callback for highlighting.
+    let sidebar_cell: Rc<RefCell<Option<Sidebar>>> = Rc::new(RefCell::new(None));
+
+    // Shared navigation callbacks: `navigate` records history,
+    // `go` moves inside it (Back/Forward buttons).
+    let context = || NavContext {
+        state: Rc::clone(&state),
+        store: store.clone(),
+        toasts: toasts.clone(),
+        pathbar: pathbar.clone(),
+        stack: stack.clone(),
+        back: back.clone(),
+        forward: forward.clone(),
+        sidebar_cell: Rc::clone(&sidebar_cell),
+    };
+    let navigate: Rc<dyn Fn(Location)> = Rc::new({
+        let ctx = context();
+        move |location: Location| navigate_to(&ctx, location, true)
     });
+    let go: Rc<dyn Fn(Location)> = Rc::new({
+        let ctx = context();
+        move |location: Location| navigate_to(&ctx, location, false)
+    });
+
+    {
+        let state = Rc::clone(&state);
+        let go = Rc::clone(&go);
+        back.connect_clicked(move |_| {
+            if state.borrow_mut().history.back().is_some() {
+                let current = state.borrow().current().expect("history after back");
+                go(current);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let go = Rc::clone(&go);
+        forward.connect_clicked(move |_| {
+            if state.borrow_mut().history.forward().is_some() {
+                let current = state.borrow().current().expect("history after forward");
+                go(current);
+            }
+        });
+    }
+
+    // Backspace climbs to the parent folder.
+    {
+        let state = Rc::clone(&state);
+        let go = Rc::clone(&go);
+        let up_action = gio::SimpleAction::new("up", None);
+        up_action.connect_activate(move |_, _| {
+            let next = {
+                let mut state = state.borrow_mut();
+                state.history.up(|current| current.parent_location());
+                state.current()
+            };
+            if let Some(next) = next {
+                go(next);
+            }
+        });
+        window.add_action(&up_action);
+        let controller = gtk::ShortcutController::new();
+        controller.set_scope(gtk::ShortcutScope::Global);
+        controller.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("BackSpace"),
+            Some(gtk::NamedAction::new("win.up")),
+        ));
+        window.add_controller(controller);
+    }
 
     // Sidebar needs the toast overlay: keep one clone for its About item.
     let sidebar = {
@@ -163,10 +228,11 @@ pub fn build(app: &adw::Application) {
                 navigate(place_location(&place));
             }),
             Rc::new(move || {
-                toasts.add_toast(adw::Toast::new("noir-files POC, Task 1"));
+                toasts.add_toast(adw::Toast::new("noir-files POC, Task 2"));
             }),
         )
     };
+    *sidebar_cell.borrow_mut() = Some(sidebar.clone());
     split.set_sidebar(Some(&sidebar.widget));
     split.set_content(Some(&main_pane));
 
@@ -191,16 +257,26 @@ pub fn build(app: &adw::Application) {
         });
     }
 
-    navigate(Location::Path(glib::home_dir()));
-    if let Some(place) = Location::Path(glib::home_dir()).sidebar_place() {
-        sidebar.set_active(&place);
-    }
+    navigate(Location::Path(crate::places::home_dir()));
     window.present();
+}
+
+/// Everything `navigate_to` needs, cloned per callback.
+#[derive(Clone)]
+struct NavContext {
+    state: Rc<RefCell<State>>,
+    store: gio::ListStore,
+    toasts: adw::ToastOverlay,
+    pathbar: PathBar,
+    stack: gtk::Stack,
+    back: gtk::Button,
+    forward: gtk::Button,
+    sidebar_cell: Rc<RefCell<Option<Sidebar>>>,
 }
 
 fn place_location(place: &Place) -> Location {
     match place {
-        Place::Home => Location::Path(glib::home_dir()),
+        Place::Home => Location::Path(crate::places::home_dir()),
         Place::Dir(path) => Location::Path(path.clone()),
         Place::Trash => Location::Trash,
         Place::Network => Location::Network,
@@ -226,27 +302,46 @@ fn open_file(toasts: &adw::ToastOverlay, entry: &Entry) {
     }
 }
 
-fn navigate_to(
-    state: Rc<RefCell<State>>,
-    store: gio::ListStore,
-    toasts: adw::ToastOverlay,
-    path_label: &gtk::Label,
-    stack: &gtk::Stack,
-    location: Location,
-) {
-    state.borrow_mut().location = location.clone();
-    path_label.set_text(&location.title());
+/// Single entry point for every folder change. `record` pushes history;
+/// Back/Forward pass false to move inside it instead.
+fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
+    if record {
+        ctx.state.borrow_mut().history.push(location.clone());
+    }
+    let (can_back, can_forward) = {
+        let state = ctx.state.borrow();
+        (state.history.can_back(), state.history.can_forward())
+    };
+    ctx.back.set_sensitive(can_back);
+    ctx.forward.set_sensitive(can_forward);
+    ctx.pathbar.render(&location, &{
+        // Segment clicks record history; rebuilt per navigation.
+        let ctx = ctx.clone();
+        Rc::new(move |destination: Location| navigate_to(&ctx, destination, true))
+            as Rc<dyn Fn(Location)>
+    });
+    if let Some(sidebar) = ctx.sidebar_cell.borrow().as_ref()
+        && let Some(place) = location.sidebar_place()
+    {
+        sidebar.set_active(&place);
+    }
 
     let file = match &location {
         Location::Path(path) => gio::File::for_path(path),
         Location::Trash => gio::File::for_uri("trash:///"),
         Location::Network => {
-            stack.set_visible_child_name("network");
+            ctx.stack.set_visible_child_name("network");
             return;
         }
     };
-    stack.set_visible_child_name("browse");
+    ctx.stack.set_visible_child_name("browse");
 
+    let NavContext {
+        state,
+        store,
+        toasts,
+        ..
+    } = ctx.clone();
     glib::spawn_future_local(async move {
         match read_dir(&file).await {
             Ok(entries) => {
@@ -260,6 +355,13 @@ fn navigate_to(
             }
         }
     });
+}
+
+fn copy_text(toasts: &adw::ToastOverlay, text: &str) {
+    if let Some(display) = gtk::gdk::Display::default() {
+        display.clipboard().set_text(text);
+        toasts.add_toast(adw::Toast::new("Path copied"));
+    }
 }
 
 fn refill(store: &gio::ListStore, entries: &[Entry]) {

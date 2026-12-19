@@ -1,6 +1,8 @@
 //! noir-files: throwaway POC file manager in Rust and GTK4 (Terminal Noir).
 
 mod fsmodel;
+mod history;
+mod places;
 mod ui;
 
 use gio::prelude::*;

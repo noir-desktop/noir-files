@@ -63,6 +63,19 @@ window {
   padding: 0 12px;
 }
 
+.main-header button:disabled {
+  color: @noir_faint;
+}
+
+.path-current {
+  font-weight: 500;
+  color: @noir_text;
+}
+
+.path-separator {
+  color: @noir-muted;
+}
+
 .pathbar {
   background-color: @noir_base;
   border: 1px solid @noir_border;
