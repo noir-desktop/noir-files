@@ -1417,11 +1417,14 @@ fn copy_text(toasts: &adw::ToastOverlay, text: &str) {
     }
 }
 
-/// First selected row, if any.
+/// Single selected row, if exactly one item is selected.
 fn selected_entry_ctx(ctx: &NavContext) -> Option<Entry> {
-    selected_entries(&ctx.store, &ctx.selection)
-        .into_iter()
-        .next()
+    let mut entries = selected_entries(&ctx.store, &ctx.selection);
+    if entries.len() == 1 {
+        entries.pop()
+    } else {
+        None
+    }
 }
 
 /// Operations (rename, copy, move, trash) are valid on local folders
