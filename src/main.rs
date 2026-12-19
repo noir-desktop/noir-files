@@ -1,4 +1,4 @@
-//! noir-files: throwaway POC file manager in Rust and GTK4 (Terminal Noir).
+//! noir-files: native file manager for Noir Desktop. Rust, GTK4, Terminal Noir.
 
 mod bookmarks;
 mod fsmodel;

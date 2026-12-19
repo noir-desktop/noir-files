@@ -1,14 +1,14 @@
 # noir-files
 
-File manager in Rust and GTK4 with the Terminal Noir theme.
+Native file manager for Noir Desktop. Rust, GTK4, Terminal Noir.
 
 ![noir-files file manager preview](assets/preview.png)
 
-> Status: throwaway proof of concept proving the Rust + GTK4 stack and the Terminal Noir desktop screens, outside the main `noir-desktop` roadmap.
+> Status: in active development. Browsing, file operations, bookmarks, drives and servers work. Tabs, a details sidebar and a Space quick preview are next, tracked in the [issues](https://github.com/noir-desktop/noir-files/issues).
 
 ## Why
 
-Wayland desktop setups built around the Terminal Noir palette lack a native file manager that shares the exact surface steps, monospace metadata, and amber selection model without carrying tabs, plugin hosts, or heavy toolbars. Web wrappers like Tauri or Electron require reimplementing Trash, MIME detection, directory monitoring, and GVfs mounts that GIO already provides out of the box.
+Wayland desktop setups built around the Terminal Noir palette lack a native file manager that shares the exact surface steps, monospace metadata, and amber selection model without heavy toolbars. Web wrappers like Tauri or Electron require reimplementing Trash, MIME detection, directory monitoring, and GVfs mounts that GIO already provides out of the box.
 
 ## Features
 
@@ -16,9 +16,9 @@ Wayland desktop setups built around the Terminal Noir palette lack a native file
 - Filter the current folder live (`Ctrl+F`) with a floating selection pill showing the selected entry and size.
 - Navigate using history (`Back`/`Forward`), clickable breadcrumb segments, `Backspace`, and native XDG places (`Desktop`, `Documents`, `Downloads`, `Pictures`, `Music`, `Videos`, `Trash`).
 - Create folders, rename, copy recursively, move, and trash items asynchronously via GIO without freezing large folders.
+- Sort by name, size or modified from the column headers, resize the columns, and hide or resize the sidebar.
 - Share GTK bookmarks (`$XDG_CONFIG_HOME/gtk-3.0/bookmarks`) live with Nautilus and other GTK file choosers.
-- Show mounted USB sticks and external drives in the sidebar, open them as folders and eject them safely.
-- Mount and browse `sftp://` and `smb://` servers via GVfs (`ssh://` normalizes to `sftp://`) with `gtk::MountOperation` prompts.
+- Open USB sticks and external drives from the sidebar and eject them safely, and mount `sftp://` and `smb://` servers via GVfs (`ssh://` normalizes to `sftp://`) with `gtk::MountOperation` prompts.
 
 ## Install
 
@@ -33,6 +33,12 @@ System dependencies:
 git clone https://github.com/noir-desktop/noir-files.git
 cd noir-files
 cargo run
+```
+
+To install the binary, the desktop entry and the icon for your user (under `~/.local`):
+
+```sh
+sh scripts/install.sh
 ```
 
 ## Usage
@@ -59,7 +65,7 @@ cargo fmt --check
 ## Security
 
 - **Local filesystem:** reads and mutates files only through GIO (`gio::File`, `copy_future`, `move_future`, `trash_future`); filenames are rendered as plain text and never passed to a shell.
-- **Configuration files:** reads and atomically writes `$XDG_CONFIG_HOME/gtk-3.0/bookmarks` (preserving unknown lines) and `$XDG_CONFIG_HOME/noir-files/view`.
+- **Configuration files:** reads and atomically writes `$XDG_CONFIG_HOME/gtk-3.0/bookmarks` (preserving unknown lines) and `$XDG_CONFIG_HOME/noir-files/view` and `sidebar-width`.
 - **Network mounts:** connects only to `sftp://` and `smb://` URIs explicitly entered or bookmarked by the user via GVfs; passwords and host trust are handled exclusively by `gtk::MountOperation` and are never stored or logged by `noir-files`.
 
 ## Contributing

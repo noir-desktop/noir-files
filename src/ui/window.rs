@@ -694,7 +694,7 @@ pub fn build(app: &adw::Application) {
                 disconnect_server(&disconnect_ctx, &disconnect_win, &uri);
             }),
             Rc::new(move || {
-                about_toasts.add_toast(adw::Toast::new("noir-files POC, Task 8"));
+                about_toasts.add_toast(adw::Toast::new("Files, the way Noir wants them."));
             }),
         )
     };

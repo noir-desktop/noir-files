@@ -2,7 +2,7 @@
 name = "noir-files"
 version = "0.5.0"
 edition = "2024"
-description = "Throwaway POC file manager in Rust and GTK4 with the Terminal Noir theme"
+description = "Native file manager for Noir Desktop. Rust, GTK4, Terminal Noir."
 license = "MIT"
 
 [dependencies]
