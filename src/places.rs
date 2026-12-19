@@ -13,6 +13,14 @@ pub struct SpecialDir {
     pub path: PathBuf,
 }
 
+/// Whether `path` is under the folders where desktops mount drives:
+/// `/run/media/<user>/...` (udisks) or `/media/...`.
+pub fn is_media_mount_path(path: &str) -> bool {
+    ["/run/media/", "/media/"]
+        .iter()
+        .any(|root| path.strip_prefix(root).is_some_and(|rest| !rest.is_empty()))
+}
+
 /// Home directory.
 pub fn home_dir() -> PathBuf {
     glib::home_dir()
@@ -98,6 +106,16 @@ pub fn breadcrumb(path: &Path) -> Vec<(String, PathBuf)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn media_paths_are_the_places_desktops_mount_drives() {
+        assert!(is_media_mount_path("/run/media/user/ROMS-128GB"));
+        assert!(is_media_mount_path("/media/user/USB"));
+        assert!(!is_media_mount_path("/"));
+        assert!(!is_media_mount_path("/home/user"));
+        assert!(!is_media_mount_path("/run/mediabox"));
+        assert!(!is_media_mount_path("/run/media"));
+    }
+
     use super::*;
 
     #[test]

@@ -378,7 +378,12 @@ impl Sidebar {
         let row = gtk::ListBoxRow::new();
         row.add_css_class("server-sidebar-row");
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let icon = gtk::Image::from_icon_name("network-server-symbolic");
+        let is_drive = uri.starts_with("file://");
+        let icon = gtk::Image::from_icon_name(if is_drive {
+            "drive-removable-media-symbolic"
+        } else {
+            "network-server-symbolic"
+        });
         icon.set_pixel_size(16);
         icon.add_css_class("place-icon");
         let name_label = gtk::Label::new(Some(name));
@@ -386,12 +391,18 @@ impl Sidebar {
         name_label.set_hexpand(true);
         name_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
-        let disconnect = gtk::Button::from_icon_name("network-offline-symbolic");
+        let disconnect = gtk::Button::from_icon_name(if is_drive {
+            "media-eject-symbolic"
+        } else {
+            "network-offline-symbolic"
+        });
         disconnect.add_css_class("flat");
         disconnect.add_css_class("server-unplug");
         disconnect.set_size_request(24, 24);
         disconnect.set_valign(gtk::Align::Center);
-        disconnect.set_tooltip_text(Some("Disconnect"));
+        let action_label = if is_drive { "Eject" } else { "Disconnect" };
+        disconnect.set_tooltip_text(Some(action_label));
+        disconnect.update_property(&[gtk::accessible::Property::Label(action_label)]);
         let uri_owned = uri.to_string();
         let on_disconnect = Rc::clone(&self.on_disconnect);
         disconnect.connect_clicked(move |_| on_disconnect(uri_owned.clone()));
@@ -400,7 +411,11 @@ impl Sidebar {
         content.append(&name_label);
         content.append(&disconnect);
         row.set_child(Some(&content));
-        row.set_tooltip_text(Some(&crate::server::display_uri(uri)));
+        let tooltip = match gio::File::for_uri(uri).path() {
+            Some(path) if is_drive => path.to_string_lossy().into_owned(),
+            _ => crate::server::display_uri(uri),
+        };
+        row.set_tooltip_text(Some(&tooltip));
         row
     }
 

@@ -543,6 +543,16 @@ pub fn build(app: &adw::Application) {
         let ctx = context();
         let window = window.clone();
         Rc::new(move |location, record| {
+            // A mounted drive is a plain local folder, not a remote to mount.
+            let location = match &location {
+                Location::Remote(uri) if uri.starts_with("file://") => {
+                    match gio::File::for_uri(uri).path() {
+                        Some(path) => Location::Path(path),
+                        None => location,
+                    }
+                }
+                _ => location,
+            };
             if let Location::Remote(uri) = location {
                 open_remote(&ctx, &window, uri, record);
             } else {
@@ -1396,6 +1406,30 @@ fn connect_server(ctx: &NavContext, window: &adw::ApplicationWindow, text: &str)
     }
 }
 
+/// Mounted drives (USB sticks, external disks) as `(name, uri)` pairs.
+fn device_mounts() -> Vec<(String, String)> {
+    gio::VolumeMonitor::get()
+        .mounts()
+        .into_iter()
+        .filter(|mount| !mount.is_shadowed())
+        .filter_map(|mount| {
+            let root = mount.default_location();
+            let path = root.path()?;
+            let removable = mount.can_eject()
+                || mount.drive().is_some_and(|drive| drive.is_removable())
+                || crate::places::is_media_mount_path(&path.to_string_lossy());
+            removable.then(|| (mount.name().to_string(), root.uri().to_string()))
+        })
+        .collect()
+}
+
+/// Everything the sidebar pins at the bottom: drives, then servers.
+fn sidebar_mounts() -> Vec<(String, String)> {
+    let mut mounts = device_mounts();
+    mounts.extend(server_mounts());
+    mounts
+}
+
 /// Mounted non-local volumes as `(name, uri)` pairs.
 fn server_mounts() -> Vec<(String, String)> {
     gio::VolumeMonitor::get()
@@ -1423,7 +1457,7 @@ fn sync_servers_now(
     menu: &Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
     current: &Location,
 ) {
-    sidebar.refresh_servers(&server_mounts(), current, menu);
+    sidebar.refresh_servers(&sidebar_mounts(), current, menu);
 }
 
 /// Refresh the servers section from the context.
@@ -1446,15 +1480,35 @@ fn disconnect_server(ctx: &NavContext, window: &adw::ApplicationWindow, uri: &st
     let operation = gtk::MountOperation::new(Some(window));
     let ctx = ctx.clone();
     glib::spawn_future_local(async move {
-        match mount
-            .unmount_with_operation_future(gio::MountUnmountFlags::empty(), Some(&operation))
-            .await
-        {
-            Ok(()) => sync_servers_ctx(&ctx),
+        // A drive is ejected so it is safe to unplug; a server is unmounted.
+        let eject = mount.can_eject();
+        let name = mount.name().to_string();
+        let result = if eject {
+            mount
+                .eject_with_operation_future(gio::MountUnmountFlags::empty(), Some(&operation))
+                .await
+        } else {
+            mount
+                .unmount_with_operation_future(gio::MountUnmountFlags::empty(), Some(&operation))
+                .await
+        };
+        match result {
+            Ok(()) => {
+                sync_servers_ctx(&ctx);
+                if eject {
+                    ctx.toasts
+                        .add_toast(adw::Toast::new(&format!("{name} ejected, safe to remove")));
+                }
+            }
             Err(err) if crate::server::is_cancelled(&err) => {}
-            Err(err) => ctx
-                .toasts
-                .add_toast(adw::Toast::new(&op_error("Cannot disconnect", &err))),
+            Err(err) => {
+                let what = if eject {
+                    "Cannot eject"
+                } else {
+                    "Cannot disconnect"
+                };
+                ctx.toasts.add_toast(adw::Toast::new(&op_error(what, &err)));
+            }
         }
     });
 }

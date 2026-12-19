@@ -17,6 +17,7 @@ Wayland desktop setups built around the Terminal Noir palette lack a native file
 - Navigate using history (`Back`/`Forward`), clickable breadcrumb segments, `Backspace`, and native XDG places (`Desktop`, `Documents`, `Downloads`, `Pictures`, `Music`, `Videos`, `Trash`).
 - Create folders, rename, copy recursively, move, and trash items asynchronously via GIO without freezing large folders.
 - Share GTK bookmarks (`$XDG_CONFIG_HOME/gtk-3.0/bookmarks`) live with Nautilus and other GTK file choosers.
+- Show mounted USB sticks and external drives in the sidebar, open them as folders and eject them safely.
 - Mount and browse `sftp://` and `smb://` servers via GVfs (`ssh://` normalizes to `sftp://`) with `gtk::MountOperation` prompts.
 
 ## Install
