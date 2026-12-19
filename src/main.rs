@@ -2,6 +2,7 @@
 
 mod fsmodel;
 mod history;
+mod ops;
 mod places;
 mod ui;
 mod view;

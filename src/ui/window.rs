@@ -13,10 +13,13 @@ use libadwaita::prelude::*;
 
 use super::STYLE;
 use super::cells::{display_name, set_cell_icon, sync_selected};
+use super::context_menu;
+use super::dialogs;
 use super::pathbar::PathBar;
 use super::sidebar::{Place, Sidebar};
 use crate::fsmodel::{self, Entry};
 use crate::history::History;
+use crate::ops;
 
 /// Where the main pane points.
 #[derive(Debug, Clone, PartialEq)]
@@ -126,7 +129,12 @@ pub fn build(app: &adw::Application) {
     selection.set_autoselect(false);
     selection.set_can_unselect(true);
 
-    let list = build_column_view(&selection);
+    let current_location: Rc<dyn Fn() -> Option<Location>> = {
+        let state = Rc::clone(&state);
+        Rc::new(move || state.borrow().current())
+    };
+
+    let list = build_column_view(&selection, &current_location);
     let scrolled = gtk::ScrolledWindow::new();
     scrolled.set_child(Some(&list));
     scrolled.set_vexpand(true);
@@ -135,7 +143,7 @@ pub fn build(app: &adw::Application) {
     let network_placeholder = gtk::Label::new(Some("Network arrives in Task 7"));
     network_placeholder.set_vexpand(true);
 
-    let grid = super::grid::build_grid(&selection);
+    let grid = super::grid::build_grid(&selection, &current_location);
     let grid_scrolled = gtk::ScrolledWindow::new();
     grid_scrolled.set_child(Some(&grid));
     grid_scrolled.set_vexpand(true);
@@ -193,7 +201,7 @@ pub fn build(app: &adw::Application) {
     });
 
     let new_folder = gtk::Button::from_icon_name("folder-new-symbolic");
-    new_folder.set_tooltip_text(Some("New folder (Task 5)"));
+    new_folder.set_tooltip_text(Some("New folder"));
     new_folder.set_sensitive(false);
 
     // Live filter: sits between the path bar and New folder.
@@ -310,6 +318,7 @@ pub fn build(app: &adw::Application) {
         pill_text: pill_text.clone(),
         pill_detail: pill_detail.clone(),
         empty: empty.clone(),
+        new_folder: new_folder.clone(),
         sidebar_cell: Rc::clone(&sidebar_cell),
     };
     let navigate: Rc<dyn Fn(Location)> = Rc::new({
@@ -426,6 +435,76 @@ pub fn build(app: &adw::Application) {
     split.set_sidebar(Some(&sidebar.widget));
     split.set_content(Some(&main_pane));
 
+    // File operations: menu items and their shortcuts share actions.
+    {
+        let ctx = context();
+        let actx = ActivateContext {
+            state: Rc::clone(&state),
+            store: store.clone(),
+            navigate: Rc::clone(&navigate),
+            toasts: toasts.clone(),
+        };
+        let open = gio::SimpleAction::new("open-selection", None);
+        open.connect_activate(move |_, _| {
+            let position = ctx.selection.selected();
+            if position != gtk::INVALID_LIST_POSITION {
+                activate_position(&actx, position);
+            }
+        });
+        window.add_action(&open);
+
+        let ctx = context();
+        let window_clone = window.clone();
+        let rename = gio::SimpleAction::new("rename-selection", None);
+        rename.connect_activate(move |_, _| {
+            rename_flow(&ctx, &window_clone);
+        });
+        window.add_action(&rename);
+
+        let ctx = context();
+        let window_clone = window.clone();
+        let copy_to = gio::SimpleAction::new("copy-to-selection", None);
+        copy_to.connect_activate(move |_, _| {
+            copy_move_flow(&ctx, &window_clone, false);
+        });
+        window.add_action(&copy_to);
+
+        let ctx = context();
+        let window_clone = window.clone();
+        let move_to = gio::SimpleAction::new("move-to-selection", None);
+        move_to.connect_activate(move |_, _| {
+            copy_move_flow(&ctx, &window_clone, true);
+        });
+        window.add_action(&move_to);
+
+        let ctx = context();
+        let window_clone = window.clone();
+        let trash = gio::SimpleAction::new("trash-selection", None);
+        trash.connect_activate(move |_, _| {
+            trash_flow(&ctx, &window_clone);
+        });
+        window.add_action(&trash);
+
+        let ctx = context();
+        let window_clone = window.clone();
+        let new = gio::SimpleAction::new("new-folder", None);
+        new.connect_activate(move |_, _| {
+            new_folder_flow(&ctx, &window_clone);
+        });
+        window.add_action(&new);
+
+        let ctx = context();
+        let window_clone = window.clone();
+        new_folder.connect_clicked(move |_| {
+            new_folder_flow(&ctx, &window_clone);
+        });
+
+        let gtk_app = app.upcast_ref::<gtk::Application>();
+        gtk_app.set_accels_for_action("win.rename-selection", &["F2"]);
+        gtk_app.set_accels_for_action("win.trash-selection", &["Delete"]);
+        gtk_app.set_accels_for_action("win.new-folder", &["<Control><Shift>n"]);
+    }
+
     // Open folders on double-click or Enter; files open in the default app.
     // Both views share the model, the filter and the selection.
     {
@@ -496,6 +575,7 @@ struct NavContext {
     pill_text: gtk::Label,
     pill_detail: gtk::Label,
     empty: gtk::Label,
+    new_folder: gtk::Button,
     sidebar_cell: Rc<RefCell<Option<Sidebar>>>,
 }
 
@@ -568,6 +648,9 @@ fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
     ctx.state.borrow_mut().filter.clear();
     ctx.selection.set_selected(gtk::INVALID_LIST_POSITION);
     ctx.pill.set_visible(false);
+    // New folder only exists outside the Trash (and Network).
+    ctx.new_folder
+        .set_sensitive(matches!(location, Location::Path(_)));
     if record {
         ctx.state.borrow_mut().history.push(location.clone());
     }
@@ -623,6 +706,222 @@ fn copy_text(toasts: &adw::ToastOverlay, text: &str) {
         display.clipboard().set_text(text);
         toasts.add_toast(adw::Toast::new("Path copied"));
     }
+}
+
+/// Selected row, if any.
+fn selected_entry_ctx(ctx: &NavContext) -> Option<Entry> {
+    ctx.selection
+        .selected_item()
+        .and_downcast::<BoxedAnyObject>()
+        .map(|obj| obj.borrow::<Entry>().clone())
+}
+
+/// Sibling names for validation, plus the current local folder.
+fn writable_target(ctx: &NavContext) -> Option<(PathBuf, Entry)> {
+    let state = ctx.state.borrow();
+    let Location::Path(dir) = state.current()? else {
+        return None;
+    };
+    let entry = selected_entry_ctx(ctx)?;
+    Some((dir, entry))
+}
+
+fn sibling_names(ctx: &NavContext) -> Vec<String> {
+    ctx.state
+        .borrow()
+        .entries
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect()
+}
+
+/// Short `What: cause` toast text from a GIO failure.
+fn op_error(what: &str, err: &glib::Error) -> String {
+    let cause = err.message().lines().next().unwrap_or("").trim();
+    if cause.is_empty() {
+        what.to_string()
+    } else {
+        format!("{what}: {cause}")
+    }
+}
+
+fn location_file(location: &Location) -> Option<gio::File> {
+    match location {
+        Location::Path(path) => Some(gio::File::for_path(path)),
+        Location::Trash => Some(gio::File::for_uri("trash:///")),
+        Location::Network => None,
+    }
+}
+
+/// Reload the current folder, selecting `select_uri` afterwards.
+fn reload_selecting(ctx: &NavContext, select_uri: Option<String>) {
+    let current = ctx.state.borrow().current();
+    let Some(location) = current else { return };
+    let Some(file) = location_file(&location) else {
+        return;
+    };
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        match read_dir(&file).await {
+            Ok(entries) => {
+                ctx.state.borrow_mut().entries = entries;
+                refill_visible(&ctx);
+                if let Some(uri) = select_uri {
+                    for position in 0..ctx.store.n_items() {
+                        let matches = ctx
+                            .store
+                            .item(position)
+                            .and_downcast::<BoxedAnyObject>()
+                            .map(|obj| obj.borrow::<Entry>().uri == uri)
+                            .unwrap_or(false);
+                        if matches {
+                            ctx.selection.set_selected(position);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                ctx.state.borrow_mut().entries.clear();
+                ctx.store.remove_all();
+                ctx.toasts
+                    .add_toast(adw::Toast::new("Cannot read this folder"));
+            }
+        }
+    });
+}
+
+/// Create a folder in the current directory.
+fn new_folder_flow(ctx: &NavContext, window: &adw::ApplicationWindow) {
+    if !matches!(ctx.state.borrow().current(), Some(Location::Path(_))) {
+        return;
+    }
+    let dir = match ctx.state.borrow().current() {
+        Some(Location::Path(dir)) => dir,
+        _ => return,
+    };
+    let siblings = sibling_names(ctx);
+    let ctx = ctx.clone();
+    let window = window.clone();
+    glib::spawn_future_local(async move {
+        let Some(name) = dialogs::prompt_name(&window, "New folder", "Create", "", &siblings).await
+        else {
+            return;
+        };
+        let target = gio::File::for_path(dir.join(&name));
+        match target.make_directory_future(glib::Priority::DEFAULT).await {
+            Ok(()) => reload_selecting(&ctx, Some(target.uri().to_string())),
+            Err(err) => ctx
+                .toasts
+                .add_toast(adw::Toast::new(&op_error("Cannot create folder", &err))),
+        }
+    });
+}
+
+/// Rename the selected file or folder.
+fn rename_flow(ctx: &NavContext, window: &adw::ApplicationWindow) {
+    let Some((_, entry)) = writable_target(ctx) else {
+        return;
+    };
+    let siblings: Vec<String> = sibling_names(ctx)
+        .into_iter()
+        .filter(|name| *name != entry.name)
+        .collect();
+    let ctx = ctx.clone();
+    let window = window.clone();
+    glib::spawn_future_local(async move {
+        let Some(name) = dialogs::prompt_name(
+            &window,
+            &format!("Rename \"{}\"", entry.name),
+            "Rename",
+            &entry.name,
+            &siblings,
+        )
+        .await
+        else {
+            return;
+        };
+        let source = gio::File::for_uri(&entry.uri);
+        match source
+            .set_display_name_future(&name, glib::Priority::DEFAULT)
+            .await
+        {
+            Ok(renamed) => reload_selecting(&ctx, Some(renamed.uri().to_string())),
+            Err(err) => ctx
+                .toasts
+                .add_toast(adw::Toast::new(&op_error("Cannot rename", &err))),
+        }
+    });
+}
+
+/// Copy or move the selected item into a chosen folder.
+fn copy_move_flow(ctx: &NavContext, window: &adw::ApplicationWindow, is_move: bool) {
+    let Some((_, entry)) = writable_target(ctx) else {
+        return;
+    };
+    let ctx = ctx.clone();
+    let window = window.clone();
+    glib::spawn_future_local(async move {
+        let dialog = gtk::FileDialog::new();
+        dialog.set_title(if is_move { "Move to…" } else { "Copy to…" });
+        let Ok(destination) = dialog.select_folder_future(Some(&window)).await else {
+            return;
+        };
+        let name = entry.name.clone();
+        if let Some(local) = destination.path()
+            && ops::unique_target(&local, &name).is_err()
+        {
+            ctx.toasts
+                .add_toast(adw::Toast::new("Already exists in the destination"));
+            return;
+        }
+        let source = gio::File::for_uri(&entry.uri);
+        let target = destination.child(&name);
+        let flags = gio::FileCopyFlags::empty();
+        let result = if is_move {
+            let (op, _progress) = source.move_future(&target, flags, glib::Priority::DEFAULT);
+            op.await
+        } else {
+            let (op, _progress) = source.copy_future(&target, flags, glib::Priority::DEFAULT);
+            op.await
+        };
+        let what = if is_move {
+            "Cannot move"
+        } else {
+            "Cannot copy"
+        };
+        match result {
+            Ok(()) => reload_selecting(&ctx, Some(target.uri().to_string())),
+            Err(err) if ops::already_exists(&err) => ctx
+                .toasts
+                .add_toast(adw::Toast::new("Already exists in the destination")),
+            Err(err) => ctx.toasts.add_toast(adw::Toast::new(&op_error(what, &err))),
+        }
+    });
+}
+
+/// Move the selected item to the Trash after confirmation.
+fn trash_flow(ctx: &NavContext, window: &adw::ApplicationWindow) {
+    let Some((_, entry)) = writable_target(ctx) else {
+        return;
+    };
+    let ctx = ctx.clone();
+    let window = window.clone();
+    glib::spawn_future_local(async move {
+        if !dialogs::confirm_trash(&window, &entry.name).await {
+            return;
+        }
+        let file = gio::File::for_uri(&entry.uri);
+        match file.trash_future(glib::Priority::DEFAULT).await {
+            Ok(()) => {
+                ctx.toasts.add_toast(adw::Toast::new("Moved to Trash"));
+                reload_selecting(&ctx, None);
+            }
+            Err(err) => ctx
+                .toasts
+                .add_toast(adw::Toast::new(&op_error("Cannot move to Trash", &err))),
+        }
+    });
 }
 
 async fn read_dir(dir: &gio::File) -> Result<Vec<Entry>, glib::Error> {
@@ -728,11 +1027,16 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-fn build_column_view(selection: &gtk::SingleSelection) -> gtk::ColumnView {
+fn build_column_view(
+    selection: &gtk::SingleSelection,
+    current: &Rc<dyn Fn() -> Option<Location>>,
+) -> gtk::ColumnView {
     let view = gtk::ColumnView::new(Some(selection.clone()));
 
     let name_factory = gtk::SignalListItemFactory::new();
-    name_factory.connect_setup(|_, obj| {
+    let name_selection = selection.clone();
+    let name_current = Rc::clone(current);
+    name_factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("list item");
         let cell = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         cell.add_css_class("file-cell");
@@ -746,6 +1050,7 @@ fn build_column_view(selection: &gtk::SingleSelection) -> gtk::ColumnView {
         cell.append(&icon);
         cell.append(&label);
         item.set_child(Some(&cell));
+        context_menu::attach_row_menu(&cell, item, &name_selection, &name_current);
         let weak_cell = glib::clone::Downgrade::downgrade(&cell);
         let weak_label = glib::clone::Downgrade::downgrade(&label);
         item.connect_selected_notify(move |item| {
@@ -778,12 +1083,12 @@ fn build_column_view(selection: &gtk::SingleSelection) -> gtk::ColumnView {
     name_column.set_expand(true);
     view.append_column(&name_column);
 
-    let size_factory = text_factory(CellKind::Size);
+    let size_factory = text_factory(CellKind::Size, selection, current);
     let size_column = gtk::ColumnViewColumn::new(Some("Size"), Some(size_factory));
     size_column.set_fixed_width(88);
     view.append_column(&size_column);
 
-    let date_factory = text_factory(CellKind::Modified);
+    let date_factory = text_factory(CellKind::Modified, selection, current);
     let date_column = gtk::ColumnViewColumn::new(Some("Modified"), Some(date_factory));
     date_column.set_fixed_width(168);
     view.append_column(&date_column);
@@ -798,12 +1103,18 @@ enum CellKind {
 }
 
 /// Text cell factory for the Size and Modified columns.
-fn text_factory(kind: CellKind) -> gtk::SignalListItemFactory {
+fn text_factory(
+    kind: CellKind,
+    selection: &gtk::SingleSelection,
+    current: &Rc<dyn Fn() -> Option<Location>>,
+) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let align = match kind {
         CellKind::Size => gtk::Align::End,
         CellKind::Modified => gtk::Align::Start,
     };
+    let text_selection = selection.clone();
+    let text_current = Rc::clone(current);
     factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("list item");
         let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -816,6 +1127,7 @@ fn text_factory(kind: CellKind) -> gtk::SignalListItemFactory {
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         cell.append(&label);
         item.set_child(Some(&cell));
+        context_menu::attach_row_menu(&cell, item, &text_selection, &text_current);
         let weak_cell = glib::clone::Downgrade::downgrade(&cell);
         let weak_label = glib::clone::Downgrade::downgrade(&label);
         item.connect_selected_notify(move |item| {

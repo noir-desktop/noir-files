@@ -1,5 +1,10 @@
 //! UI shell: sidebar, header, file list and toasts.
 
+pub mod cells;
+pub mod context_menu;
+pub mod dialogs;
+pub mod grid;
+pub mod pathbar;
 pub mod sidebar;
 pub mod window;
 
