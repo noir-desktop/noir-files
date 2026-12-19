@@ -491,3 +491,12 @@ columnview > listview > row > cell:not(:first-child) {
 .file-cell.selected .mono {
   color: @noir_text;
 }
+
+/* Drag strip on the right edge of the sidebar. */
+.sidebar-handle {
+  background: none;
+}
+
+.sidebar-handle:hover {
+  background-color: @noir_border;
+}

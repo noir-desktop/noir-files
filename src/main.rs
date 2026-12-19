@@ -4,6 +4,7 @@ mod bookmarks;
 mod fsmodel;
 mod history;
 mod icons;
+mod layout;
 mod monitor;
 mod ops;
 mod places;

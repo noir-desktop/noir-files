@@ -1,6 +1,6 @@
 //! Main window: sidebar plus header, file list and toasts (Task 1).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::SystemTime;
@@ -123,8 +123,9 @@ pub fn build(app: &adw::Application) {
 
     // Fixed 232px sidebar on every window size (min = max).
     let split = adw::OverlaySplitView::new();
-    split.set_min_sidebar_width(232.0);
-    split.set_max_sidebar_width(232.0);
+    let sidebar_width = crate::layout::load_sidebar_width();
+    split.set_min_sidebar_width(sidebar_width);
+    split.set_max_sidebar_width(sidebar_width);
     split.set_show_sidebar(true);
     split.set_collapsed(false);
     toasts.set_child(Some(&split));
@@ -230,6 +231,20 @@ pub fn build(app: &adw::Application) {
     overlay.add_overlay(&pill);
     overlay.add_overlay(&empty);
 
+    let sidebar_toggle = gtk::ToggleButton::new();
+    sidebar_toggle.set_icon_name("sidebar-show-symbolic");
+    sidebar_toggle.add_css_class("header-btn");
+    sidebar_toggle.set_size_request(28, 28);
+    sidebar_toggle.set_valign(gtk::Align::Center);
+    sidebar_toggle.set_tooltip_text(Some("Show or hide the sidebar (F9)"));
+    sidebar_toggle.set_active(true);
+    sidebar_toggle.update_property(&[gtk::accessible::Property::Label("Toggle sidebar")]);
+    split
+        .bind_property("show-sidebar", &sidebar_toggle, "active")
+        .bidirectional()
+        .sync_create()
+        .build();
+
     let back = gtk::Button::from_icon_name("go-previous-symbolic");
     back.add_css_class("header-btn");
     back.set_size_request(28, 28);
@@ -307,6 +322,7 @@ pub fn build(app: &adw::Application) {
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     header.add_css_class("main-header");
     header.set_size_request(-1, 48);
+    header.append(&sidebar_toggle);
     header.append(&back);
     header.append(&forward);
     header.append(&pathbar.widget);
@@ -518,8 +534,18 @@ pub fn build(app: &adw::Application) {
             filter.grab_focus();
         });
         window.add_action(&focus_filter);
+        let split = split.clone();
+        let toggle_sidebar = gio::SimpleAction::new("toggle-sidebar", None);
+        toggle_sidebar.connect_activate(move |_, _| {
+            split.set_show_sidebar(!split.shows_sidebar());
+        });
+        window.add_action(&toggle_sidebar);
         let controller = gtk::ShortcutController::new();
         controller.set_scope(gtk::ShortcutScope::Global);
+        controller.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("F9"),
+            Some(gtk::NamedAction::new("win.toggle-sidebar")),
+        ));
         controller.add_shortcut(gtk::Shortcut::new(
             gtk::ShortcutTrigger::parse_string("<Control>f"),
             Some(gtk::NamedAction::new("win.focus-filter")),
@@ -597,7 +623,48 @@ pub fn build(app: &adw::Application) {
         )
     };
     *sidebar_cell.borrow_mut() = Some(sidebar.clone());
-    split.set_sidebar(Some(&sidebar.widget));
+    // The sidebar width is fixed to one value (min = max); dragging the
+    // handle on its right edge moves that value and saves it.
+    let sidebar_frame = gtk::Overlay::new();
+    sidebar_frame.set_child(Some(&sidebar.widget));
+    let handle = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    handle.add_css_class("sidebar-handle");
+    handle.set_size_request(6, -1);
+    handle.set_halign(gtk::Align::End);
+    handle.set_vexpand(true);
+    handle.set_cursor_from_name(Some("col-resize"));
+    let drag = gtk::GestureDrag::new();
+    let start_width = Rc::new(Cell::new(sidebar_width));
+    {
+        let split = split.clone();
+        let start_width = Rc::clone(&start_width);
+        drag.connect_drag_begin(move |_, _, _| start_width.set(split.min_sidebar_width()));
+    }
+    {
+        let split = split.clone();
+        let start_width = Rc::clone(&start_width);
+        drag.connect_drag_update(move |_, offset_x, _| {
+            let width = crate::layout::clamp_sidebar_width(start_width.get() + offset_x);
+            // Widen the maximum first, narrow the minimum first, so
+            // min never exceeds max between the two calls.
+            if width > split.max_sidebar_width() {
+                split.set_max_sidebar_width(width);
+                split.set_min_sidebar_width(width);
+            } else {
+                split.set_min_sidebar_width(width);
+                split.set_max_sidebar_width(width);
+            }
+        });
+    }
+    {
+        let split = split.clone();
+        drag.connect_drag_end(move |_, _, _| {
+            crate::layout::save_sidebar_width(split.min_sidebar_width());
+        });
+    }
+    handle.add_controller(drag);
+    sidebar_frame.add_overlay(&handle);
+    split.set_sidebar(Some(&sidebar_frame));
 
     sync_sidebar(
         &sidebar,
