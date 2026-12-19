@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.6.0](https://github.com/noir-desktop/noir-files/compare/v0.5.0...v0.6.0) (2026-12-19)
+
+
+### Features
+
+* **browse:** copy, move and open every selected item with counts ([278027b](https://github.com/noir-desktop/noir-files/commit/278027b4675a4888ddac9aa93e542fabdabb8589))
+* **browse:** invert the selection from the views and the path bar menu ([6f5bb1b](https://github.com/noir-desktop/noir-files/commit/6f5bb1bcd90b50bec75d350da664d52e3e4f32e0))
+* **browse:** keep multi-selection on right-click with a scoped menu ([bfa24b1](https://github.com/noir-desktop/noir-files/commit/bfa24b1c10adabd0f2da3b1c347870255f7bae02))
+* **browse:** select all and select none from the file views ([ec49156](https://github.com/noir-desktop/noir-files/commit/ec491565d9fef5fa681a161da6646879c03792ef))
+* **browse:** select several items with MultiSelection and a counting pill ([e5a9527](https://github.com/noir-desktop/noir-files/commit/e5a9527b314cdac9badbc1082227223ab5a6b47a))
+* **browse:** trash every selected item with counted toasts ([37cee35](https://github.com/noir-desktop/noir-files/commit/37cee35525bc71c8c36265e3f497b5740e373edf))
+
+
+### Bug Fixes
+
+* **browse:** require single selection for rename and bookmark actions ([8c1ad41](https://github.com/noir-desktop/noir-files/commit/8c1ad4153bba94211645a934ccff982e307c209c))
+
 ## [0.5.0](https://github.com/noir-desktop/noir-files/compare/v0.4.0...v0.5.0) (2026-12-19)
 
 

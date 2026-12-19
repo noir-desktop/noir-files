@@ -1,6 +1,6 @@
 [package]
 name = "noir-files"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Native file manager for Noir Desktop. Rust, GTK4, Terminal Noir."
 license = "MIT"
