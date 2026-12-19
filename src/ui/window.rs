@@ -278,6 +278,9 @@ pub fn build(app: &adw::Application) {
     search_button.set_size_request(28, 28);
     search_button.set_valign(gtk::Align::Center);
     search_button.set_tooltip_text(Some("Filter (Ctrl+F)"));
+    // A click must not steal focus from the filter: the focus-leave would
+    // close an empty filter first and the click would reopen it.
+    search_button.set_focus_on_click(false);
 
     // Live filter: replaces the path bar in the header while searching
     // (Ctrl+F), like Nautilus. It is hidden otherwise.
