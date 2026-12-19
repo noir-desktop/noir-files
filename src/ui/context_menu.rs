@@ -12,20 +12,24 @@ use crate::fsmodel::Entry;
 /// whether that selection is already bookmarked.
 pub struct MenuState {
     pub location: Location,
-    pub selected: Option<Entry>,
+    pub selected: Vec<Entry>,
     pub bookmarked: bool,
 }
 
-/// Menu for a selected row: full operations on writable locations,
-/// Open only inside the Trash and on the Network page.
+/// Menu for the selection: full operations on writable locations,
+/// Open only inside the Trash and on the Network page. Rename and
+/// the bookmark entry need exactly one selected item.
 pub fn file_menu(state: &MenuState) -> gio::Menu {
     let menu = gio::Menu::new();
     menu.append(Some("Open"), Some("win.open-selection"));
     if allows_ops(&state.location) {
-        menu.append(Some("Rename…"), Some("win.rename-selection"));
+        if state.selected.len() == 1 {
+            menu.append(Some("Rename…"), Some("win.rename-selection"));
+        }
         menu.append(Some("Copy to…"), Some("win.copy-to-selection"));
         menu.append(Some("Move to…"), Some("win.move-to-selection"));
-        if let Some(entry) = &state.selected
+        if let Some(entry) = state.selected.first()
+            && state.selected.len() == 1
             && entry.is_dir
         {
             if state.bookmarked {
@@ -84,7 +88,9 @@ pub fn attach_row_menu(
         let menu_state = Rc::clone(menu_state);
         move |gesture, _pressed, x, y| {
             gesture.set_state(gtk::EventSequenceState::Claimed);
-            selection.select_item(item.position(), true);
+            if !selection.is_selected(item.position()) {
+                selection.select_item(item.position(), true);
+            }
             if let Some(state) = menu_state() {
                 let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
                 popup(&cell, &rect, &state);
@@ -99,7 +105,9 @@ pub fn attach_row_menu(
         let selection = selection.clone();
         let menu_state = Rc::clone(menu_state);
         move |widget, _| {
-            selection.select_item(item.position(), true);
+            if !selection.is_selected(item.position()) {
+                selection.select_item(item.position(), true);
+            }
             if let Some(state) = menu_state() {
                 let rect = gtk::gdk::Rectangle::new(widget.width() / 2, widget.height() / 2, 1, 1);
                 popup(&cell, &rect, &state);

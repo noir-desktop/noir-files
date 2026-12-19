@@ -155,10 +155,8 @@ pub fn build(app: &adw::Application) {
         Rc::new(move || {
             let borrowed = state.borrow();
             let location = borrowed.current()?;
-            let selected = selected_entries(&menu_store, &menu_selection)
-                .into_iter()
-                .next();
-            let bookmarked = selected.as_ref().is_some_and(|entry| {
+            let selected = selected_entries(&menu_store, &menu_selection);
+            let bookmarked = selected.first().is_some_and(|entry| {
                 bookmarks.borrow().as_ref().is_some_and(|rows| {
                     rows.iter().any(|row| match row {
                         crate::bookmarks::Row::Entry { uri, .. } => *uri == entry.uri,
