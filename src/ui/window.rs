@@ -688,6 +688,26 @@ pub fn build(app: &adw::Application) {
             none_ctx.selection.unselect_all();
         });
         window.add_action(&select_none);
+        let inv_ctx = context();
+        let invert_selection = gio::SimpleAction::new("invert-selection", None);
+        invert_selection.connect_activate(move |_, _| {
+            let current = inv_ctx.state.borrow().current();
+            let Some(current) = current else {
+                return;
+            };
+            if current.file().is_none() {
+                return;
+            }
+            let selected: Vec<u32> = (0..inv_ctx.store.n_items())
+                .filter(|position| inv_ctx.selection.is_selected(*position))
+                .collect();
+            let keep = crate::selection::invert(&selected, inv_ctx.store.n_items());
+            inv_ctx.selection.unselect_all();
+            for position in keep {
+                inv_ctx.selection.select_item(position, false);
+            }
+        });
+        window.add_action(&invert_selection);
         for view in [
             list.upcast_ref::<gtk::Widget>(),
             grid.upcast_ref::<gtk::Widget>(),
@@ -701,6 +721,10 @@ pub fn build(app: &adw::Application) {
             controller.add_shortcut(gtk::Shortcut::new(
                 gtk::ShortcutTrigger::parse_string("<Control><Shift>a"),
                 Some(gtk::NamedAction::new("win.select-none")),
+            ));
+            controller.add_shortcut(gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string("<Control><Shift>i"),
+                Some(gtk::NamedAction::new("win.invert-selection")),
             ));
             view.add_controller(controller);
         }

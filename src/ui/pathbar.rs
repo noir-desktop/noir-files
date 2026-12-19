@@ -55,7 +55,6 @@ impl PathBar {
             "reload",
             "paste",
             "paste-link",
-            "select-all",
             "properties",
         ] {
             group.add_action(&gio::SimpleAction::new(name, None));
@@ -146,6 +145,27 @@ fn path_menu_item(label: &str, action: &str, accel: Option<&str>) -> gio::MenuIt
     item
 }
 
+/// Selection entries with their shortcuts, sharing the window actions.
+fn selection_section() -> gio::Menu {
+    let section = gio::Menu::new();
+    section.append_item(&path_menu_item(
+        "Select All",
+        "win.select-all",
+        Some("<Control>a"),
+    ));
+    section.append_item(&path_menu_item(
+        "Select None",
+        "win.select-none",
+        Some("<Control><Shift>a"),
+    ));
+    section.append_item(&path_menu_item(
+        "Invert Selection",
+        "win.invert-selection",
+        Some("<Control><Shift>i"),
+    ));
+    section
+}
+
 fn build_pathbar_menu() -> gio::Menu {
     let menu = gio::Menu::new();
 
@@ -166,10 +186,11 @@ fn build_pathbar_menu() -> gio::Menu {
     location_section.append_item(&path_menu_item("Copy Location", "pathbar.copy-path", None));
     menu.append_section(None, &location_section);
 
+    menu.append_section(None, &selection_section());
+
     let edit_section = gio::Menu::new();
     edit_section.append_item(&path_menu_item("Paste", "pathbar.paste", None));
     edit_section.append_item(&path_menu_item("Paste as Link", "pathbar.paste-link", None));
-    edit_section.append_item(&path_menu_item("Select All", "pathbar.select-all", None));
     menu.append_section(None, &edit_section);
 
     let props_section = gio::Menu::new();

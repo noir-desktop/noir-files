@@ -51,6 +51,7 @@ sh scripts/install.sh
 | `Ctrl+Shift+N` | Create a new folder |
 | `F2` / `Delete` | Rename / move selected item to Trash |
 | `Ctrl+A` / `Ctrl+Shift+A` | Select all visible items / clear the selection |
+| `Ctrl+Shift+I` | Invert the selection |
 | `F9` / `Ctrl+B` | Show or hide the left sidebar |
 | `Ctrl+D` | Bookmark the current folder |
 | `Menu` / `Shift+F10` / Right click | Open context menu |

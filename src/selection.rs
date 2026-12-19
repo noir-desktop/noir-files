@@ -32,6 +32,12 @@ pub fn summary(entries: &[Entry]) -> (String, String) {
     }
 }
 
+/// Positions to keep when inverting: every position in `0..total`
+/// that is not in `selected`.
+pub fn invert(selected: &[u32], total: u32) -> Vec<u32> {
+    (0..total).filter(|pos| !selected.contains(pos)).collect()
+}
+
 /// Label for the Trash confirmation: `"name"` for one item,
 /// `N items` for several.
 pub fn trash_label(entries: &[Entry]) -> String {
@@ -91,6 +97,14 @@ mod tests {
             ]),
             "3 items"
         );
+    }
+
+    #[test]
+    fn invert_covers_empty_full_and_partial_sets() {
+        assert_eq!(invert(&[], 0), Vec::<u32>::new());
+        assert_eq!(invert(&[], 3), vec![0, 1, 2]);
+        assert_eq!(invert(&[0, 1, 2], 3), Vec::<u32>::new());
+        assert_eq!(invert(&[0, 2], 5), vec![1, 3, 4]);
     }
 
     #[test]
