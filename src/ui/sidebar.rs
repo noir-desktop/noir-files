@@ -48,6 +48,21 @@ enum Target {
     },
 }
 
+/// Drop target on the sidebar: a folder or the Trash.
+#[derive(Debug, Clone)]
+pub enum SidebarDrop {
+    Folder(gio::File),
+    Trash,
+}
+
+/// Handle a file drop onto a sidebar row; the bool asks for the Ask menu.
+pub type SidebarDropFn =
+    Rc<dyn Fn(&gtk::ListBoxRow, gtk::gdk::Rectangle, SidebarDrop, Vec<gio::File>, bool)>;
+
+/// Modifier tracker plus the pending right-button flag for sidebar drops.
+pub type SidebarDropMods =
+    Rc<RefCell<Option<(Rc<super::dnd_cell::ModifierTracker>, Rc<Cell<bool>>)>>>;
+
 /// Sidebar widget plus programmatic selection.
 #[derive(Clone)]
 pub struct Sidebar {
@@ -60,6 +75,8 @@ pub struct Sidebar {
     servers: gtk::ListBox,
     server_rows: Rc<RefCell<Vec<(gtk::ListBoxRow, String)>>>,
     on_disconnect: Rc<dyn Fn(String)>,
+    on_drop: Rc<RefCell<Option<SidebarDropFn>>>,
+    drop_mods: SidebarDropMods,
 }
 
 impl Sidebar {
@@ -194,7 +211,22 @@ impl Sidebar {
             servers,
             server_rows,
             on_disconnect,
+            on_drop: Rc::new(RefCell::new(None)),
+            drop_mods: Rc::new(RefCell::new(None)),
         }
+    }
+
+    /// Handle drops of files onto places, bookmarks and drives.
+    /// The `bool` is true when the Ask menu should open (Alt held or
+    /// a right-button drag).
+    pub fn set_drop_handler(
+        &self,
+        on_drop: SidebarDropFn,
+        tracker: Rc<super::dnd_cell::ModifierTracker>,
+        ask_next: Rc<Cell<bool>>,
+    ) {
+        *self.on_drop.borrow_mut() = Some(on_drop);
+        *self.drop_mods.borrow_mut() = Some((tracker, ask_next));
     }
 
     /// Rebuild places and bookmark rows, highlighting `current`.
@@ -255,6 +287,24 @@ impl Sidebar {
             if !bookmark_targets.is_empty() {
                 self.list.append(&divider_row());
                 append_group(bookmark_targets);
+            }
+        }
+        if let (Some(on_drop), Some((tracker, ask_next))) = (
+            self.on_drop.borrow().clone(),
+            self.drop_mods.borrow().clone(),
+        ) {
+            for (row, target) in self.rows.borrow().iter() {
+                let dest = match target {
+                    Target::Place(Place::Trash) => Some(SidebarDrop::Trash),
+                    Target::Place(Place::Network) => None,
+                    Target::Place(place) => place_location(place).file().map(SidebarDrop::Folder),
+                    Target::Bookmark { uri, .. } => {
+                        Some(SidebarDrop::Folder(gio::File::for_uri(uri)))
+                    }
+                };
+                if let Some(dest) = dest {
+                    attach_row_drop(row, dest, &on_drop, &tracker, &ask_next);
+                }
             }
         }
 
@@ -343,6 +393,20 @@ impl Sidebar {
             }
         }
         let current_uri = super::window::location_uri(current);
+        if let (Some(on_drop), Some((tracker, ask_next))) = (
+            self.on_drop.borrow().clone(),
+            self.drop_mods.borrow().clone(),
+        ) {
+            for (row, uri) in self.server_rows.borrow().iter() {
+                attach_row_drop(
+                    row,
+                    SidebarDrop::Folder(gio::File::for_uri(uri)),
+                    &on_drop,
+                    &tracker,
+                    &ask_next,
+                );
+            }
+        }
         {
             let server_rows = self.server_rows.borrow();
             for (row, uri) in server_rows.iter() {
@@ -490,6 +554,52 @@ fn build_sidebar_menu() -> gio::Menu {
     menu.append_section(None, &app_section);
 
     menu
+}
+
+/// Accept file drops on a sidebar row, highlighting it while hovered.
+/// The Network row never gets a target; the current folder is refused
+/// later by the drop handler.
+fn attach_row_drop(
+    row: &gtk::ListBoxRow,
+    dest: SidebarDrop,
+    on_drop: &SidebarDropFn,
+    tracker: &Rc<super::dnd_cell::ModifierTracker>,
+    ask_next: &Rc<Cell<bool>>,
+) {
+    let target = gtk::DropTarget::new(
+        gtk::gdk::FileList::static_type(),
+        gtk::gdk::DragAction::COPY | gtk::gdk::DragAction::MOVE | gtk::gdk::DragAction::ASK,
+    );
+    {
+        let row_enter = row.clone();
+        target.connect_enter(move |_, _, _| {
+            row_enter.add_css_class("drop-active");
+            gtk::gdk::DragAction::MOVE
+        });
+    }
+    {
+        let row_leave = row.clone();
+        target.connect_leave(move |_| {
+            row_leave.remove_css_class("drop-active");
+        });
+    }
+    {
+        let on_drop = Rc::clone(on_drop);
+        let tracker = Rc::clone(tracker);
+        let ask_next = Rc::clone(ask_next);
+        let row_drop = row.clone();
+        target.connect_drop(move |_, value, x, y| {
+            row_drop.remove_css_class("drop-active");
+            let Ok(list) = value.get::<gtk::gdk::FileList>() else {
+                return false;
+            };
+            let ask = ask_next.take() || tracker.get().alt;
+            let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+            on_drop(&row_drop, rect, dest.clone(), list.files(), ask);
+            true
+        });
+    }
+    row.add_controller(target);
 }
 
 fn divider_row() -> gtk::ListBoxRow {

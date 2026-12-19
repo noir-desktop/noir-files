@@ -3,6 +3,7 @@
 pub mod cells;
 pub mod context_menu;
 pub mod dialogs;
+pub mod dnd_cell;
 pub mod grid;
 pub mod network;
 pub mod pathbar;

@@ -12,11 +12,14 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use super::STYLE;
-use super::cells::{display_name, item_entry, set_cell_icon, sync_selected, sync_text_selected};
+use super::cells::{
+    display_name, item_entry, set_cell_icon, sync_cut, sync_selected, sync_text_selected,
+};
 use super::context_menu;
 use super::dialogs;
+use super::dnd_cell::{self, CellDrop, DndHooks, ModifierTracker};
 use super::pathbar::PathBar;
-use super::sidebar::{Place, Sidebar};
+use super::sidebar::{Place, Sidebar, SidebarDrop};
 use crate::fsmodel::{self, Entry};
 use crate::history::History;
 use crate::ops;
@@ -173,21 +176,38 @@ pub fn build(app: &adw::Application) {
     };
 
     let icons = Rc::new(crate::icons::IconSet::load());
-    let list = build_column_view(&selection, &menu_state, &icons);
+    // Clipboard, undo stack and the Ask menu pending drop: per window,
+    // in memory only. A new operation clears the redo stack.
+    let clip: ClipState = Rc::new(RefCell::new(None));
+    let is_cut: Rc<dyn Fn(&str) -> bool> = {
+        let clip = Rc::clone(&clip);
+        Rc::new(move |uri: &str| crate::clipboard::is_cut_uri(&clip.borrow(), uri))
+    };
+    // Filled once the window actions exist; cells bind afterwards.
+    let dnd_hooks: Rc<RefCell<Option<Rc<DndHooks>>>> = Rc::new(RefCell::new(None));
+    let list = build_column_view(&selection, &menu_state, &icons, &dnd_hooks, &is_cut);
     let scrolled = gtk::ScrolledWindow::new();
     scrolled.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     scrolled.set_propagate_natural_width(false);
     scrolled.set_propagate_natural_height(false);
     scrolled.set_child(Some(&list));
+    {
+        let list = list.clone();
+        dnd_cell::guard_rubberband(&scrolled, move |on| list.set_enable_rubberband(on));
+    }
     scrolled.set_vexpand(true);
     scrolled.set_hexpand(true);
 
-    let grid = super::grid::build_grid(&selection, &menu_state, &icons);
+    let grid = super::grid::build_grid(&selection, &menu_state, &icons, &dnd_hooks, &is_cut);
     let grid_scrolled = gtk::ScrolledWindow::new();
     grid_scrolled.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     grid_scrolled.set_propagate_natural_width(false);
     grid_scrolled.set_propagate_natural_height(false);
     grid_scrolled.set_child(Some(&grid));
+    {
+        let grid = grid.clone();
+        dnd_cell::guard_rubberband(&grid_scrolled, move |on| grid.set_enable_rubberband(on));
+    }
     grid_scrolled.set_vexpand(true);
     grid_scrolled.set_hexpand(true);
 
@@ -491,6 +511,23 @@ pub fn build(app: &adw::Application) {
         )
     };
 
+    let clip_guard: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let undo_stack: Rc<RefCell<crate::undo::UndoStack>> =
+        Rc::new(RefCell::new(crate::undo::UndoStack::new()));
+    let pending_drop: Rc<RefCell<Option<PendingDrop>>> = Rc::new(RefCell::new(None));
+    let paste = gio::SimpleAction::new("paste", None);
+    paste.set_enabled(false);
+    let undo_act = gio::SimpleAction::new("undo", None);
+    undo_act.set_enabled(false);
+    let redo_act = gio::SimpleAction::new("redo", None);
+    redo_act.set_enabled(false);
+
+    // Ctrl, Shift and Alt held during a drag; right-button drags set
+    // `ask_next` on begin and the drop consumes it for the Ask menu.
+    let modifiers = ModifierTracker::new();
+    modifiers.watch(&window);
+    let ask_next: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+
     // Shared navigation callbacks: `navigate` records history,
     // `go` moves inside it (Back/Forward buttons).
     let context = || NavContext {
@@ -508,6 +545,13 @@ pub fn build(app: &adw::Application) {
         pill_detail: pill_detail.clone(),
         empty: empty.clone(),
         new_folder: new_folder.clone(),
+        paste: paste.clone(),
+        undo_act: undo_act.clone(),
+        redo_act: redo_act.clone(),
+        clip: Rc::clone(&clip),
+        clip_guard: Rc::clone(&clip_guard),
+        undo_stack: Rc::clone(&undo_stack),
+        pending_drop: Rc::clone(&pending_drop),
         bookmarks: Rc::clone(&bookmarks),
         bookmark_menu: Rc::clone(&bookmark_menu_handler),
         server_menu: Rc::clone(&server_menu_handler),
@@ -753,6 +797,100 @@ pub fn build(app: &adw::Application) {
         )
     };
     *sidebar_cell.borrow_mut() = Some(sidebar.clone());
+    // Drops onto places, bookmarks and drives move or copy there; the
+    // Trash row trashes with the usual confirmation and an Undo button.
+    {
+        let ctx = context();
+        let tracker = Rc::clone(&modifiers);
+        sidebar.set_drop_handler(
+            Rc::new(
+                move |anchor: &gtk::ListBoxRow,
+                      rect: gtk::gdk::Rectangle,
+                      dest: SidebarDrop,
+                      files: Vec<gio::File>,
+                      ask: bool| {
+                    let mods = tracker.get();
+                    match dest {
+                        SidebarDrop::Trash => {
+                            trash_dropped(&ctx, anchor.upcast_ref(), files);
+                        }
+                        SidebarDrop::Folder(folder) => {
+                            drop_files(&ctx, anchor.upcast_ref(), rect, folder, files, ask, mods)
+                        }
+                    }
+                },
+            ),
+            Rc::clone(&modifiers),
+            Rc::clone(&ask_next),
+        );
+    }
+    // Right-click on empty space clears the selection and opens the body
+    // menu; the Menu key does the same when nothing is selected.
+    {
+        let body_state: Rc<dyn Fn() -> Option<context_menu::BodyState>> = {
+            let ctx = context();
+            Rc::new(move || {
+                let location = ctx.state.borrow().current()?;
+                if !allows_ops(&location) {
+                    return None;
+                }
+                let stack = ctx.undo_stack.borrow();
+                Some(context_menu::BodyState {
+                    can_paste: ctx.clip.borrow().is_some(),
+                    undo_label: stack.undo_label(),
+                    redo_label: stack.redo_label(),
+                })
+            })
+        };
+        for scrolled in [&scrolled, &grid_scrolled] {
+            let press = gtk::GestureClick::new();
+            press.set_button(3);
+            let body_state = Rc::clone(&body_state);
+            let body_selection = selection.clone();
+            let anchor = scrolled.clone();
+            press.connect_pressed(move |gesture, _, x, y| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                body_selection.unselect_all();
+                if let Some(state) = body_state() {
+                    let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+                    context_menu::popup(&anchor, &rect, &context_menu::body_menu(&state));
+                }
+            });
+            scrolled.add_controller(press);
+        }
+        for view in [
+            list.upcast_ref::<gtk::Widget>(),
+            grid.upcast_ref::<gtk::Widget>(),
+        ] {
+            let open_body = gtk::CallbackAction::new({
+                let body_state = Rc::clone(&body_state);
+                let key_store = store.clone();
+                let key_selection = selection.clone();
+                move |widget: &gtk::Widget, _| {
+                    let selected = (0..key_store.n_items())
+                        .filter(|position| key_selection.is_selected(*position))
+                        .count();
+                    if selected > 0 {
+                        return glib::Propagation::Proceed;
+                    }
+                    if let Some(state) = body_state() {
+                        let rect = gtk::gdk::Rectangle::new(8, 8, 1, 1);
+                        context_menu::popup(widget, &rect, &context_menu::body_menu(&state));
+                    }
+                    glib::Propagation::Stop
+                }
+            });
+            let controller = gtk::ShortcutController::new();
+            controller.set_scope(gtk::ShortcutScope::Local);
+            for trigger in ["Menu", "<Shift>F10"] {
+                controller.add_shortcut(gtk::Shortcut::new(
+                    gtk::ShortcutTrigger::parse_string(trigger),
+                    Some(open_body.clone()),
+                ));
+            }
+            view.add_controller(controller);
+        }
+    }
     // The sidebar width is fixed to one value (min = max); dragging the
     // handle on its right edge moves that value and saves it.
     let sidebar_frame = gtk::Overlay::new();
@@ -960,6 +1098,143 @@ pub fn build(app: &adw::Application) {
         gtk_app.set_accels_for_action("win.toggle-folder-bookmark", &["<Control>d"]);
     }
 
+    // Clipboard, undo and the Ask menu: one action shared by the menus
+    // and the view shortcuts below.
+    {
+        let ctx = context();
+        let copy_ctx = ctx.clone();
+        let copy = gio::SimpleAction::new("copy", None);
+        copy.connect_activate(move |_, _| copy_cut_flow(&copy_ctx, false));
+        window.add_action(&copy);
+
+        let cut_ctx = ctx.clone();
+        let cut = gio::SimpleAction::new("cut", None);
+        cut.connect_activate(move |_, _| copy_cut_flow(&cut_ctx, true));
+        window.add_action(&cut);
+
+        let paste_ctx = ctx.clone();
+        ctx.paste
+            .connect_activate(move |_, _| paste_flow(&paste_ctx));
+        window.add_action(&ctx.paste);
+
+        let doc_ctx = ctx.clone();
+        let window_clone = window.clone();
+        let new_doc = gio::SimpleAction::new("new-document", None);
+        new_doc.connect_activate(move |_, _| new_document_flow(&doc_ctx, &window_clone));
+        window.add_action(&new_doc);
+
+        let undo_ctx = ctx.clone();
+        ctx.undo_act
+            .connect_activate(move |_, _| run_undo(&undo_ctx));
+        window.add_action(&ctx.undo_act);
+
+        let redo_ctx = ctx.clone();
+        ctx.redo_act
+            .connect_activate(move |_, _| run_redo(&redo_ctx));
+        window.add_action(&ctx.redo_act);
+
+        let move_ctx = ctx.clone();
+        let drop_move = gio::SimpleAction::new("drop-move-here", None);
+        drop_move.connect_activate(move |_, _| run_pending_drop(&move_ctx, true));
+        window.add_action(&drop_move);
+
+        let copy_ctx = ctx.clone();
+        let drop_copy = gio::SimpleAction::new("drop-copy-here", None);
+        drop_copy.connect_activate(move |_, _| run_pending_drop(&copy_ctx, false));
+        window.add_action(&drop_copy);
+
+        let cancel_ctx = ctx.clone();
+        let drop_cancel = gio::SimpleAction::new("drop-cancel", None);
+        drop_cancel.connect_activate(move |_, _| {
+            *cancel_ctx.pending_drop.borrow_mut() = None;
+        });
+        window.add_action(&drop_cancel);
+
+        // Our own write keeps the stash; a change from another app
+        // clears it, and navigation refreshes the button either way.
+        if let Some(display) = gtk::gdk::Display::default() {
+            let changed_ctx = ctx.clone();
+            display.clipboard().connect_changed(move |_| {
+                if !changed_ctx.clip_guard.take() {
+                    let was_cut = matches!(*changed_ctx.clip.borrow(), Some((_, true)));
+                    *changed_ctx.clip.borrow_mut() = None;
+                    if was_cut {
+                        refresh_cut_visuals(&changed_ctx);
+                    }
+                }
+                sync_paste(&changed_ctx);
+            });
+        }
+
+        // App-wide shortcuts: copying stays available after navigating
+        // away from the views. The actions themselves back off while the
+        // filter entry has focus, so text editing keeps working there.
+        let controller = gtk::ShortcutController::new();
+        controller.set_scope(gtk::ShortcutScope::Global);
+        for (trigger, action) in [
+            ("<Control>c", "win.copy"),
+            ("<Control>x", "win.cut"),
+            ("<Control>v", "win.paste"),
+            ("<Control>z", "win.undo"),
+            ("<Shift><Control>z", "win.redo"),
+        ] {
+            controller.add_shortcut(gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string(trigger),
+                Some(gtk::NamedAction::new(action)),
+            ));
+        }
+        window.add_controller(controller);
+    }
+
+    // Drag the selection onto folders; drop it there or on the sidebar.
+    {
+        let ctx = context();
+        let hooks_tracker = Rc::clone(&modifiers);
+        let hooks_ask = Rc::clone(&ask_next);
+        let press_button: Rc<Cell<u32>> = Rc::new(Cell::new(0));
+        let drag_store = store.clone();
+        let drag_selection = selection.clone();
+        let hooks = Rc::new(DndHooks {
+            drag_files: Rc::new(move |item: &gtk::ListItem| {
+                if !drag_selection.is_selected(item.position()) {
+                    drag_selection.select_item(item.position(), true);
+                }
+                selected_entries(&drag_store, &drag_selection)
+                    .into_iter()
+                    .map(|entry| gio::File::for_uri(&entry.uri))
+                    .collect()
+            }),
+            on_drop: Rc::new({
+                let ctx = ctx.clone();
+                let hooks_tracker = Rc::clone(&hooks_tracker);
+                move |anchor: &gtk::Box, drop: CellDrop, rect: gtk::gdk::Rectangle| {
+                    // The Trash and the Network page accept no drop.
+                    let current = ctx.state.borrow().current();
+                    let Some(current) = current else {
+                        return;
+                    };
+                    if !allows_ops(&current) {
+                        return;
+                    }
+                    let mods = hooks_tracker.get();
+                    drop_files(
+                        &ctx,
+                        anchor.upcast_ref(),
+                        rect,
+                        drop.dest,
+                        drop.files,
+                        drop.ask,
+                        mods,
+                    );
+                }
+            }),
+            modifiers: hooks_tracker,
+            ask_next: hooks_ask,
+            press_button,
+        });
+        *dnd_hooks.borrow_mut() = Some(hooks);
+    }
+
     // Network page: connected servers list plus Connect to server bar.
     let network_page = {
         let connect_ctx = context();
@@ -1090,6 +1365,16 @@ fn open_entries(ctx: &ActivateContext, entries: &[Entry]) {
     }
 }
 
+/// Copied or cut URIs plus the cut flag; `None` means nothing copied.
+type ClipState = Rc<RefCell<Option<(Vec<String>, bool)>>>;
+
+/// A drop waiting for the Ask menu choice.
+#[derive(Clone)]
+struct PendingDrop {
+    dest: gio::File,
+    files: Vec<gio::File>,
+}
+
 /// Everything `navigate_to` needs, cloned per callback.
 #[derive(Clone)]
 struct NavContext {
@@ -1107,6 +1392,16 @@ struct NavContext {
     pill_detail: gtk::Label,
     empty: gtk::Label,
     new_folder: gio::SimpleAction,
+    paste: gio::SimpleAction,
+    undo_act: gio::SimpleAction,
+    redo_act: gio::SimpleAction,
+    /// Selected URIs plus the cut flag; `None` means nothing copied.
+    clip: ClipState,
+    /// True while our own clipboard write is in flight, so the changed
+    /// signal does not clear the stash we just wrote.
+    clip_guard: Rc<Cell<bool>>,
+    undo_stack: Rc<RefCell<crate::undo::UndoStack>>,
+    pending_drop: Rc<RefCell<Option<PendingDrop>>>,
     bookmarks: Rc<RefCell<Option<Vec<crate::bookmarks::Row>>>>,
     bookmark_menu: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
     server_menu: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
@@ -1275,6 +1570,8 @@ fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
     ctx.pill.set_visible(false);
     // New folder only exists outside the Trash (and Network).
     ctx.new_folder.set_enabled(allows_ops(&location));
+    sync_paste(ctx);
+    sync_undo_redo(ctx);
     if record {
         ctx.state.borrow_mut().history.push(location.clone());
     }
@@ -1319,6 +1616,884 @@ fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
             }
         }
     });
+}
+
+/// Short display name of a file URI for toasts.
+fn uri_name(uri: &str) -> String {
+    gio::File::for_uri(uri)
+        .basename()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Whether `file` sits directly inside `dest_uri`.
+fn parent_is(file: &gio::File, dest_uri: &str) -> bool {
+    file.parent()
+        .is_some_and(|parent| parent.uri().as_str() == dest_uri)
+}
+
+/// Whether `file` exists right now.
+fn exists_now(file: &gio::File) -> bool {
+    file.query_exists(None::<&gio::Cancellable>)
+}
+
+/// Move one file without overwriting; the caller checked the target.
+async fn move_one(source: &gio::File, target: &gio::File) -> Result<(), glib::Error> {
+    let (op, _progress) =
+        source.move_future(target, gio::FileCopyFlags::empty(), glib::Priority::DEFAULT);
+    op.await
+}
+
+/// Directory check that never blocks the UI thread.
+async fn query_is_dir(file: &gio::File) -> Option<bool> {
+    let info = file
+        .query_info_future(
+            "standard::type",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            glib::Priority::DEFAULT,
+        )
+        .await
+        .ok()?;
+    Some(info.file_type() == gio::FileType::Directory)
+}
+
+/// Filesystem id for the mount comparison behind move-by-default.
+async fn fs_id(file: &gio::File) -> Option<String> {
+    let info = file
+        .query_filesystem_info_future("id::filesystem", glib::Priority::DEFAULT)
+        .await
+        .ok()?;
+    info.attribute_as_string("id::filesystem")
+        .map(|id| id.to_string())
+}
+
+/// Same mount means move, another mount means copy.
+async fn same_filesystem(a: &gio::File, b: &gio::File) -> Option<bool> {
+    Some(fs_id(a).await? == fs_id(b).await?)
+}
+
+/// Copy or move `source` into `dest` under `name`, never overwriting.
+async fn transfer_one(
+    dest: &gio::File,
+    source: &gio::File,
+    name: &str,
+    is_dir: bool,
+    is_move: bool,
+) -> Result<(), glib::Error> {
+    let target = dest.child(name);
+    if exists_now(&target) {
+        return Err(glib::Error::new(gio::IOErrorEnum::Exists, "exists"));
+    }
+    if is_move {
+        move_one(source, &target).await
+    } else {
+        copy_recursive(source.clone(), target, is_dir).await
+    }
+}
+
+/// One planned transfer with its direction already decided.
+struct Planned {
+    source: gio::File,
+    name: String,
+    is_dir: bool,
+    is_move: bool,
+}
+
+/// Run planned transfers with counted toasts and one undo record.
+async fn transfer_items(ctx: &NavContext, dest: &gio::File, planned: Vec<Planned>) {
+    if planned.is_empty() {
+        return;
+    }
+    let dest_uri = dest.uri().to_string();
+    let mut done = 0;
+    let mut sources = Vec::new();
+    let mut copies = Vec::new();
+    for item in &planned {
+        let what = if item.is_move {
+            "Cannot move"
+        } else {
+            "Cannot copy"
+        };
+        match transfer_one(dest, &item.source, &item.name, item.is_dir, item.is_move).await {
+            Ok(()) => {
+                done += 1;
+                sources.push(item.source.uri().to_string());
+                copies.push(dest.child(&item.name).uri().to_string());
+            }
+            Err(err) if crate::ops::already_exists(&err) => {}
+            Err(err) => ctx.toasts.add_toast(adw::Toast::new(&op_error(what, &err))),
+        }
+    }
+    let total = planned.len();
+    let verb = if planned[0].is_move {
+        "moved"
+    } else {
+        "copied"
+    };
+    let text = match (done, total) {
+        (1, 1) => format!("1 item {verb}"),
+        _ if done == total => format!("{done} items {verb}"),
+        _ => format!("{done} of {total} items {verb}"),
+    };
+    ctx.toasts.add_toast(adw::Toast::new(&text));
+    if done > 0 {
+        if planned[0].is_move {
+            record(
+                ctx,
+                crate::undo::Op::Moved {
+                    sources,
+                    dest_dir: dest_uri,
+                },
+            );
+        } else {
+            record(ctx, crate::undo::Op::Copied { sources, copies });
+        }
+        reload_selecting(ctx, None);
+    }
+}
+
+/// Record one user action and refresh the undo and redo buttons.
+fn record(ctx: &NavContext, op: crate::undo::Op) {
+    ctx.undo_stack.borrow_mut().push(op);
+    sync_undo_redo(ctx);
+}
+
+/// Grey out Undo and Redo when their stack is empty.
+fn sync_undo_redo(ctx: &NavContext) {
+    let stack = ctx.undo_stack.borrow();
+    ctx.undo_act.set_enabled(stack.can_undo());
+    ctx.redo_act.set_enabled(stack.can_redo());
+}
+
+/// Toast with an Undo button running the same code as Ctrl+Z.
+fn toast_with_undo(ctx: &NavContext, text: &str) {
+    let toast = adw::Toast::new(text);
+    toast.set_button_label(Some("Undo"));
+    let undo_ctx = ctx.clone();
+    toast.connect_button_clicked(move |_| run_undo(&undo_ctx));
+    ctx.toasts.add_toast(toast);
+}
+
+/// Rebind visible cells so cut opacity reflects the clipboard while
+/// preserving the current selection.
+fn refresh_cut_visuals(ctx: &NavContext) {
+    let selected_uris: Vec<String> = selected_entries(&ctx.store, &ctx.selection)
+        .into_iter()
+        .map(|entry| entry.uri)
+        .collect();
+    refill_visible(ctx);
+    for pos in 0..ctx.store.n_items() {
+        if let Some(entry) = selected_entry(&ctx.store, pos)
+            && selected_uris.iter().any(|uri| uri == &entry.uri)
+        {
+            ctx.selection.select_item(pos, false);
+        }
+    }
+}
+
+/// Whether the system clipboard currently offers files.
+fn clipboard_has_files() -> bool {
+    let Some(display) = gtk::gdk::Display::default() else {
+        return false;
+    };
+    let formats = display.clipboard().formats();
+    formats.contain_mime_type("x-special/gnome-copied-files")
+        || formats.contains_type(gtk::gdk::FileList::static_type())
+}
+
+/// Enable Paste only in writable folders when files are available.
+fn sync_paste(ctx: &NavContext) {
+    let allowed = ctx
+        .state
+        .borrow()
+        .current()
+        .is_some_and(|location| allows_ops(&location));
+    ctx.paste
+        .set_enabled(allowed && (ctx.clip.borrow().is_some() || clipboard_has_files()));
+}
+
+/// Copy or cut the selection: stash the URIs and offer both clipboard
+/// formats so other file managers accept the same files.
+fn copy_cut_flow(ctx: &NavContext, cut: bool) {
+    if ctx.filter.has_focus() {
+        return;
+    }
+    let entries = selected_entries(&ctx.store, &ctx.selection);
+    if entries.is_empty() {
+        return;
+    }
+    let uris: Vec<String> = entries.iter().map(|entry| entry.uri.clone()).collect();
+    *ctx.clip.borrow_mut() = Some((uris.clone(), cut));
+    let refs: Vec<&str> = uris.iter().map(String::as_str).collect();
+    if let Some(display) = gtk::gdk::Display::default() {
+        ctx.clip_guard.set(true);
+        let files: Vec<gio::File> = uris.iter().map(|uri| gio::File::for_uri(uri)).collect();
+        let file_list = gtk::gdk::FileList::from_array(&files);
+        let file_provider = gtk::gdk::ContentProvider::for_value(&file_list.to_value());
+        let bytes = glib::Bytes::from(crate::clipboard::encode(&refs, cut).as_bytes());
+        let gnome_provider =
+            gtk::gdk::ContentProvider::for_bytes("x-special/gnome-copied-files", &bytes);
+        let union = gtk::gdk::ContentProvider::new_union(&[gnome_provider, file_provider]);
+        let _ = display.clipboard().set_content(Some(&union));
+    }
+    sync_paste(ctx);
+    refresh_cut_visuals(ctx);
+}
+
+/// Paste where the clipboard points: same folder copies with `(copy)`
+/// names, other folders skip taken names, cut moves and then clears.
+fn paste_flow(ctx: &NavContext) {
+    if ctx.filter.has_focus() {
+        return;
+    }
+    let current = ctx.state.borrow().current();
+    let Some(current) = current else {
+        return;
+    };
+    if !allows_ops(&current) {
+        return;
+    }
+    if let Some((uris, cut)) = ctx.clip.borrow().clone() {
+        let ctx = ctx.clone();
+        glib::spawn_future_local(async move {
+            run_paste(&ctx, uris, cut, true).await;
+        });
+        return;
+    }
+    // Nothing copied here: try files copied in another app.
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        let Some(display) = gtk::gdk::Display::default() else {
+            return;
+        };
+        let read = display
+            .clipboard()
+            .read_future(&["x-special/gnome-copied-files"], glib::Priority::DEFAULT)
+            .await;
+        if let Ok((stream, _)) = read {
+            let mut raw = Vec::new();
+            let mut ok = true;
+            loop {
+                match stream
+                    .read_bytes_future(8192, glib::Priority::DEFAULT)
+                    .await
+                {
+                    Ok(bytes) if bytes.is_empty() => break,
+                    Ok(bytes) => raw.extend_from_slice(&bytes),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if let Some((uris, cut)) = crate::clipboard::decode(&text) {
+                    run_paste(&ctx, uris, cut, false).await;
+                    return;
+                }
+            }
+        }
+        if let Ok(value) = display
+            .clipboard()
+            .read_value_future(gtk::gdk::FileList::static_type(), glib::Priority::DEFAULT)
+            .await
+            && let Ok(list) = value.get::<gtk::gdk::FileList>()
+        {
+            let uris: Vec<String> = list
+                .files()
+                .into_iter()
+                .map(|file| file.uri().to_string())
+                .collect();
+            if !uris.is_empty() {
+                run_paste(&ctx, uris, false, false).await;
+            }
+        }
+    });
+}
+
+/// Paste `uris` into the current folder.
+async fn run_paste(ctx: &NavContext, uris: Vec<String>, cut: bool, clear_after_cut: bool) {
+    let current = ctx.state.borrow().current();
+    let Some(current) = current else {
+        return;
+    };
+    if !allows_ops(&current) {
+        return;
+    }
+    let Some(dest) = current.file() else {
+        return;
+    };
+    let dest_uri = dest.uri().to_string();
+    let mut taken: Vec<String> = sibling_names(ctx);
+    let mut planned = Vec::new();
+    for uri in &uris {
+        let source = gio::File::for_uri(uri);
+        let name = source
+            .basename()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let same_folder = parent_is(&source, &dest_uri);
+        if cut && same_folder {
+            continue;
+        }
+        if same_folder {
+            let existing: Vec<&str> = taken.iter().map(String::as_str).collect();
+            let target = crate::ops::copy_name(&name, &existing);
+            taken.push(target.clone());
+            let Some(is_dir) = query_is_dir(&source).await else {
+                continue;
+            };
+            planned.push(Planned {
+                source,
+                name: target,
+                is_dir,
+                is_move: false,
+            });
+        } else if taken.iter().any(|taken| taken == &name) {
+            continue;
+        } else {
+            let Some(is_dir) = query_is_dir(&source).await else {
+                continue;
+            };
+            if is_dir && (dest_uri == *uri || dest_uri.starts_with(&format!("{uri}/"))) {
+                ctx.toasts
+                    .add_toast(adw::Toast::new("Cannot paste a folder into itself"));
+                return;
+            }
+            taken.push(name.clone());
+            planned.push(Planned {
+                source,
+                name,
+                is_dir,
+                is_move: cut,
+            });
+        }
+    }
+    if planned.is_empty() {
+        return;
+    }
+    transfer_items(ctx, &dest, planned).await;
+    if cut && clear_after_cut {
+        *ctx.clip.borrow_mut() = None;
+        ctx.paste.set_enabled(false);
+        if let Some(display) = gtk::gdk::Display::default() {
+            let _ = display
+                .clipboard()
+                .set_content(None::<&gtk::gdk::ContentProvider>);
+        }
+        refresh_cut_visuals(ctx);
+    }
+}
+
+/// Create an empty document with a unique name, selected afterwards.
+fn new_document_flow(ctx: &NavContext, window: &adw::ApplicationWindow) {
+    let Some(current) = ctx.state.borrow().current() else {
+        return;
+    };
+    if !allows_ops(&current) {
+        return;
+    }
+    let Some(dest) = current.file() else {
+        return;
+    };
+    let siblings = sibling_names(ctx);
+    let refs: Vec<&str> = siblings.iter().map(String::as_str).collect();
+    let name = crate::ops::unique_name("New Document", &refs);
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        let target = dest.child(&name);
+        let created = match dest.path() {
+            Some(local) => std::fs::write(local.join(&name), b"").is_ok(),
+            None => match target
+                .create_future(gio::FileCreateFlags::NONE, glib::Priority::DEFAULT)
+                .await
+            {
+                Ok(stream) => stream.close_future(glib::Priority::DEFAULT).await.is_ok(),
+                Err(_) => false,
+            },
+        };
+        if !created {
+            ctx.toasts
+                .add_toast(adw::Toast::new("Cannot create document"));
+            return;
+        }
+        record(
+            &ctx,
+            crate::undo::Op::Created {
+                uri: target.uri().to_string(),
+                is_dir: false,
+            },
+        );
+        ctx.toasts
+            .add_toast(adw::Toast::new(&format!("Created {name}")));
+        reload_selecting(&ctx, Some(target.uri().to_string()));
+    });
+    let _ = window;
+}
+
+/// Drop files onto a folder: Ask opens the menu, otherwise move by
+/// default on the same mount and copy across mounts, Ctrl and Shift win.
+fn drop_files(
+    ctx: &NavContext,
+    anchor: &gtk::Widget,
+    rect: gtk::gdk::Rectangle,
+    dest: gio::File,
+    files: Vec<gio::File>,
+    ask: bool,
+    mods: dnd_cell::Modifiers,
+) {
+    if ask {
+        *ctx.pending_drop.borrow_mut() = Some(PendingDrop { dest, files });
+        context_menu::popup(anchor, &rect, &context_menu::ask_menu());
+        return;
+    }
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        let dest_uri = dest.uri().to_string();
+        let mut items = Vec::new();
+        for file in files {
+            let same_parent = parent_is(&file, &dest_uri);
+            if same_parent {
+                continue;
+            }
+            let name = file
+                .basename()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let Some(is_dir) = query_is_dir(&file).await else {
+                continue;
+            };
+            items.push((file, name, is_dir));
+        }
+        if items.is_empty() {
+            return;
+        }
+        for (file, _, is_dir) in &items {
+            if *is_dir {
+                let base = file.uri().to_string();
+                if dest_uri == base || dest_uri.starts_with(&format!("{base}/")) {
+                    ctx.toasts
+                        .add_toast(adw::Toast::new("Cannot move a folder into itself"));
+                    return;
+                }
+            }
+        }
+        let same_mount = same_filesystem(&items[0].0, &dest).await.unwrap_or(true);
+        let source_dir = items[0]
+            .0
+            .parent()
+            .map(|parent| parent.uri().to_string())
+            .unwrap_or_default();
+        let mut planned = Vec::new();
+        for (file, name, is_dir) in items {
+            let uri = file.uri().to_string();
+            let decision = crate::dnd::decide(&crate::dnd::DropOpts {
+                ctrl: mods.ctrl,
+                shift: mods.shift,
+                ask: false,
+                same_mount,
+                source_dir: &source_dir,
+                target_dir: &dest_uri,
+                dragged_is_dir: is_dir,
+                dragged_path: &uri,
+            });
+            planned.push(Planned {
+                source: file,
+                name,
+                is_dir,
+                is_move: decision == crate::dnd::Decision::Move,
+            });
+        }
+        transfer_items(&ctx, &dest, planned).await;
+    });
+}
+
+/// Run the Ask menu choice for the pending drop.
+fn run_pending_drop(ctx: &NavContext, is_move: bool) {
+    let Some(pending) = ctx.pending_drop.borrow_mut().take() else {
+        return;
+    };
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        let dest_uri = pending.dest.uri().to_string();
+        let mut items = Vec::new();
+        for file in pending.files {
+            let same_parent = parent_is(&file, &dest_uri);
+            if same_parent {
+                continue;
+            }
+            let name = file
+                .basename()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let Some(is_dir) = query_is_dir(&file).await else {
+                continue;
+            };
+            if is_dir {
+                let base = file.uri().to_string();
+                if dest_uri == base || dest_uri.starts_with(&format!("{base}/")) {
+                    ctx.toasts
+                        .add_toast(adw::Toast::new("Cannot move a folder into itself"));
+                    return;
+                }
+            }
+            items.push(Planned {
+                source: file,
+                name,
+                is_dir,
+                is_move,
+            });
+        }
+        transfer_items(&ctx, &pending.dest, items).await;
+    });
+}
+
+/// Drop files onto the Trash row: confirm once, trash each, offer Undo.
+fn trash_dropped(ctx: &NavContext, anchor: &gtk::Widget, files: Vec<gio::File>) {
+    if files.is_empty() {
+        return;
+    }
+    let Some(root) = anchor.root().and_downcast::<adw::ApplicationWindow>() else {
+        return;
+    };
+    let names: Vec<String> = files
+        .iter()
+        .map(|file| {
+            file.basename()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+        .collect();
+    let label = if names.len() == 1 {
+        format!("\"{}\"", names[0])
+    } else {
+        format!("{} items", names.len())
+    };
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        if !dialogs::confirm_trash(&root, &label).await {
+            return;
+        }
+        let mut done = 0;
+        let mut originals = Vec::new();
+        let mut kept = Vec::new();
+        for (file, name) in files.iter().zip(names.iter()) {
+            match file.trash_future(glib::Priority::DEFAULT).await {
+                Ok(()) => {
+                    done += 1;
+                    originals.push(file.uri().to_string());
+                    kept.push(name.clone());
+                }
+                Err(err) => ctx
+                    .toasts
+                    .add_toast(adw::Toast::new(&op_error("Cannot move to Trash", &err))),
+            }
+        }
+        if done > 0 {
+            record(
+                &ctx,
+                crate::undo::Op::Trashed {
+                    originals,
+                    names: kept,
+                },
+            );
+            let text = if done == files.len() {
+                if done == 1 {
+                    "Moved to Trash".to_string()
+                } else {
+                    format!("{done} items moved to Trash")
+                }
+            } else {
+                format!("{done} of {} items moved to Trash", files.len())
+            };
+            toast_with_undo(&ctx, &text);
+            reload_selecting(&ctx, None);
+        }
+    });
+}
+
+/// Undo the last action, or toast when the stack is empty. A failed
+/// single-item undo keeps its entry and changes nothing.
+fn run_undo(ctx: &NavContext) {
+    if ctx.filter.has_focus() {
+        return;
+    }
+    let Some(op) = ctx.undo_stack.borrow().last() else {
+        ctx.toasts.add_toast(adw::Toast::new("Nothing to undo"));
+        return;
+    };
+    if let Some(blocker) = undo_blocker(&op) {
+        ctx.toasts.add_toast(adw::Toast::new(&blocker));
+        return;
+    }
+    let op = ctx.undo_stack.borrow_mut().undo().expect("undo after peek");
+    sync_undo_redo(ctx);
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        apply_op(&ctx, &op, false).await;
+        sync_undo_redo(&ctx);
+        reload_selecting(&ctx, None);
+    });
+}
+
+/// Redo the last undone action, or toast when there is nothing to redo.
+fn run_redo(ctx: &NavContext) {
+    if ctx.filter.has_focus() {
+        return;
+    }
+    if ctx.undo_stack.borrow().redo_label().is_none() {
+        ctx.toasts.add_toast(adw::Toast::new("Nothing to redo"));
+        return;
+    }
+    let op = ctx.undo_stack.borrow_mut().redo().expect("redo after peek");
+    sync_undo_redo(ctx);
+    let ctx = ctx.clone();
+    glib::spawn_future_local(async move {
+        apply_op(&ctx, &op, true).await;
+        sync_undo_redo(&ctx);
+        reload_selecting(&ctx, None);
+    });
+}
+
+/// Why a single-item undo cannot run without changing anything.
+fn undo_blocker(op: &crate::undo::Op) -> Option<String> {
+    match op {
+        crate::undo::Op::Created { uri, .. } => {
+            if exists_now(&gio::File::for_uri(uri)) {
+                None
+            } else {
+                Some(format!("Cannot undo: {} is gone", uri_name(uri)))
+            }
+        }
+        crate::undo::Op::Renamed { from, to } => {
+            if !exists_now(&gio::File::for_uri(to)) {
+                Some(format!("Cannot undo: {} is gone", uri_name(to)))
+            } else if exists_now(&gio::File::for_uri(from)) {
+                Some(format!("Cannot undo: {} already exists", uri_name(from)))
+            } else {
+                None
+            }
+        }
+        crate::undo::Op::Moved { sources, dest_dir } if sources.len() == 1 => {
+            let current = gio::File::for_uri(dest_dir).child(uri_name(&sources[0]));
+            if !exists_now(&current) {
+                Some(format!("Cannot undo: {} is gone", uri_name(&sources[0])))
+            } else if exists_now(&gio::File::for_uri(&sources[0])) {
+                Some(format!(
+                    "Cannot undo: {} already exists",
+                    uri_name(&sources[0])
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Apply an operation or its inverse for undo and redo.
+async fn apply_op(ctx: &NavContext, op: &crate::undo::Op, redo: bool) {
+    match op {
+        crate::undo::Op::Created { uri, is_dir } => {
+            let file = gio::File::for_uri(uri);
+            if redo {
+                if exists_now(&file) {
+                    ctx.toasts.add_toast(adw::Toast::new(&format!(
+                        "Cannot redo: {} already exists",
+                        uri_name(uri)
+                    )));
+                    return;
+                }
+                let done = if *is_dir {
+                    file.make_directory_future(glib::Priority::DEFAULT)
+                        .await
+                        .is_ok()
+                } else {
+                    match file
+                        .create_future(gio::FileCreateFlags::NONE, glib::Priority::DEFAULT)
+                        .await
+                    {
+                        Ok(stream) => stream.close_future(glib::Priority::DEFAULT).await.is_ok(),
+                        Err(_) => false,
+                    }
+                };
+                if !done {
+                    ctx.toasts
+                        .add_toast(adw::Toast::new(&format!("Cannot redo: {}", uri_name(uri))));
+                }
+            } else if file.trash_future(glib::Priority::DEFAULT).await.is_err() {
+                ctx.toasts.add_toast(adw::Toast::new(&format!(
+                    "Cannot undo: {} is gone",
+                    uri_name(uri)
+                )));
+            }
+        }
+        crate::undo::Op::Renamed { from, to } => {
+            let (source_uri, target_name) = if redo {
+                (from.as_str(), uri_name(to))
+            } else {
+                (to.as_str(), uri_name(from))
+            };
+            let source = gio::File::for_uri(source_uri);
+            if source
+                .set_display_name_future(&target_name, glib::Priority::DEFAULT)
+                .await
+                .is_err()
+            {
+                ctx.toasts.add_toast(adw::Toast::new(&format!(
+                    "Cannot undo: {}",
+                    uri_name(source_uri)
+                )));
+            }
+        }
+        crate::undo::Op::Moved { sources, dest_dir } => {
+            let dest = gio::File::for_uri(dest_dir);
+            for source_uri in sources {
+                let source = gio::File::for_uri(source_uri);
+                let (from, to) = if redo {
+                    (source, dest.child(uri_name(source_uri)))
+                } else {
+                    (dest.child(uri_name(source_uri)), source)
+                };
+                if !exists_now(&from) {
+                    ctx.toasts.add_toast(adw::Toast::new(&format!(
+                        "Cannot undo: {} is gone",
+                        uri_name(source_uri)
+                    )));
+                    continue;
+                }
+                if exists_now(&to) {
+                    ctx.toasts.add_toast(adw::Toast::new(&format!(
+                        "Cannot undo: {} already exists",
+                        uri_name(to.uri().as_str())
+                    )));
+                    continue;
+                }
+                if move_one(&from, &to).await.is_err() {
+                    ctx.toasts.add_toast(adw::Toast::new(&format!(
+                        "Cannot undo: {}",
+                        uri_name(source_uri)
+                    )));
+                }
+            }
+        }
+        crate::undo::Op::Copied { sources, copies } => {
+            if redo {
+                for (source_uri, copy_uri) in sources.iter().zip(copies.iter()) {
+                    let source = gio::File::for_uri(source_uri);
+                    let target = gio::File::for_uri(copy_uri);
+                    if exists_now(&target) {
+                        continue;
+                    }
+                    let is_dir = query_is_dir(&source).await.unwrap_or(false);
+                    if copy_recursive(source, target, is_dir).await.is_err() {
+                        ctx.toasts.add_toast(adw::Toast::new(&format!(
+                            "Cannot redo: {}",
+                            uri_name(source_uri)
+                        )));
+                    }
+                }
+            } else {
+                for copy_uri in copies {
+                    let copy = gio::File::for_uri(copy_uri);
+                    if exists_now(&copy)
+                        && copy.trash_future(glib::Priority::DEFAULT).await.is_err()
+                    {
+                        ctx.toasts.add_toast(adw::Toast::new(&format!(
+                            "Cannot undo: {}",
+                            uri_name(copy_uri)
+                        )));
+                    }
+                }
+            }
+        }
+        crate::undo::Op::Trashed { originals, names } => {
+            if redo {
+                for original in originals {
+                    let file = gio::File::for_uri(original);
+                    if exists_now(&file)
+                        && file.trash_future(glib::Priority::DEFAULT).await.is_err()
+                    {
+                        ctx.toasts.add_toast(adw::Toast::new(&format!(
+                            "Cannot redo: {}",
+                            uri_name(original)
+                        )));
+                    }
+                }
+            } else {
+                for (original, name) in originals.iter().zip(names.iter()) {
+                    let target = gio::File::for_uri(original);
+                    if exists_now(&target) {
+                        ctx.toasts.add_toast(adw::Toast::new(&format!(
+                            "Cannot undo: {name} already exists"
+                        )));
+                        continue;
+                    }
+                    match find_trash_uri(original).await {
+                        Some(uri) => {
+                            let trashed = gio::File::for_uri(&uri);
+                            if move_one(&trashed, &target).await.is_err() {
+                                ctx.toasts
+                                    .add_toast(adw::Toast::new(&format!("Cannot undo: {name}")));
+                            }
+                        }
+                        None => ctx
+                            .toasts
+                            .add_toast(adw::Toast::new(&format!("Cannot undo: {name} is gone"))),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Newest Trash item whose original path matches `orig_uri`, if any.
+async fn find_trash_uri(orig_uri: &str) -> Option<String> {
+    let wanted = gio::File::for_uri(orig_uri)
+        .path()?
+        .to_string_lossy()
+        .into_owned();
+    let trash = gio::File::for_uri("trash:///");
+    let enumerator = trash
+        .enumerate_children_future(
+            "standard::name,trash::orig-path,trash::deletion-date",
+            gio::FileQueryInfoFlags::NONE,
+            glib::Priority::DEFAULT,
+        )
+        .await
+        .ok()?;
+    let mut candidates = Vec::new();
+    loop {
+        let infos = enumerator
+            .next_files_future(100, glib::Priority::DEFAULT)
+            .await
+            .ok()?;
+        if infos.is_empty() {
+            break;
+        }
+        for info in infos {
+            let Some(path) = info.attribute_as_string("trash::orig-path") else {
+                continue;
+            };
+            let time = info.deletion_date().map(|date| date.to_unix()).unwrap_or(0);
+            candidates.push(crate::undo::TrashCandidate {
+                uri: enumerator.child(&info).uri().to_string(),
+                orig_path: path.to_string(),
+                deletion_time: time,
+            });
+        }
+    }
+    crate::undo::pick_trash_item(&candidates, &wanted)
 }
 
 /// Watch `file` for external changes. Any previous monitor and
@@ -1669,7 +2844,16 @@ fn new_folder_flow(ctx: &NavContext, window: &adw::ApplicationWindow) {
         };
         let target = dir.child(&name);
         match target.make_directory_future(glib::Priority::DEFAULT).await {
-            Ok(()) => reload_selecting(&ctx, Some(target.uri().to_string())),
+            Ok(()) => {
+                record(
+                    &ctx,
+                    crate::undo::Op::Created {
+                        uri: target.uri().to_string(),
+                        is_dir: true,
+                    },
+                );
+                reload_selecting(&ctx, Some(target.uri().to_string()));
+            }
             Err(err) => ctx
                 .toasts
                 .add_toast(adw::Toast::new(&op_error("Cannot create folder", &err))),
@@ -1705,7 +2889,16 @@ fn rename_flow(ctx: &NavContext, window: &adw::ApplicationWindow) {
             .set_display_name_future(&name, glib::Priority::DEFAULT)
             .await
         {
-            Ok(renamed) => reload_selecting(&ctx, Some(renamed.uri().to_string())),
+            Ok(renamed) => {
+                record(
+                    &ctx,
+                    crate::undo::Op::Renamed {
+                        from: entry.uri.clone(),
+                        to: renamed.uri().to_string(),
+                    },
+                );
+                reload_selecting(&ctx, Some(renamed.uri().to_string()));
+            }
             Err(err) => ctx
                 .toasts
                 .add_toast(adw::Toast::new(&op_error("Cannot rename", &err))),
@@ -1789,7 +2982,26 @@ fn copy_move_flow(ctx: &NavContext, window: &adw::ApplicationWindow, is_move: bo
                 "Cannot copy"
             };
             match copy_move_one(&destination, entry, is_move).await {
-                Ok(()) => reload_selecting(&ctx, Some(target.uri().to_string())),
+                Ok(()) => {
+                    if is_move {
+                        record(
+                            &ctx,
+                            crate::undo::Op::Moved {
+                                sources: vec![entry.uri.clone()],
+                                dest_dir: destination.uri().to_string(),
+                            },
+                        );
+                    } else {
+                        record(
+                            &ctx,
+                            crate::undo::Op::Copied {
+                                sources: vec![entry.uri.clone()],
+                                copies: vec![target.uri().to_string()],
+                            },
+                        );
+                    }
+                    reload_selecting(&ctx, Some(target.uri().to_string()));
+                }
                 Err(err) if ops::already_exists(&err) => ctx
                     .toasts
                     .add_toast(adw::Toast::new("Already exists in the destination")),
@@ -1810,6 +3022,28 @@ fn copy_move_flow(ctx: &NavContext, window: &adw::ApplicationWindow, is_move: bo
         } else {
             let text = format!("{done} of {total} items {verb}");
             ctx.toasts.add_toast(adw::Toast::new(&text));
+        }
+        if done > 0 {
+            if is_move {
+                record(
+                    &ctx,
+                    crate::undo::Op::Moved {
+                        sources: entries.iter().map(|entry| entry.uri.clone()).collect(),
+                        dest_dir: destination.uri().to_string(),
+                    },
+                );
+            } else {
+                record(
+                    &ctx,
+                    crate::undo::Op::Copied {
+                        sources: entries.iter().map(|entry| entry.uri.clone()).collect(),
+                        copies: entries
+                            .iter()
+                            .map(|entry| destination.child(&entry.name).uri().to_string())
+                            .collect(),
+                    },
+                );
+            }
         }
         reload_selecting(&ctx, None);
     });
@@ -1884,7 +3118,14 @@ fn trash_flow(ctx: &NavContext, window: &adw::ApplicationWindow) {
             let file = gio::File::for_uri(&entries[0].uri);
             match file.trash_future(glib::Priority::DEFAULT).await {
                 Ok(()) => {
-                    ctx.toasts.add_toast(adw::Toast::new("Moved to Trash"));
+                    record(
+                        &ctx,
+                        crate::undo::Op::Trashed {
+                            originals: vec![entries[0].uri.clone()],
+                            names: vec![entries[0].name.clone()],
+                        },
+                    );
+                    toast_with_undo(&ctx, "Moved to Trash");
                 }
                 Err(err) => ctx
                     .toasts
@@ -1898,9 +3139,18 @@ fn trash_flow(ctx: &NavContext, window: &adw::ApplicationWindow) {
             async move { file.trash_future(glib::Priority::DEFAULT).await }
         })
         .await;
+        if done > 0 {
+            record(
+                &ctx,
+                crate::undo::Op::Trashed {
+                    originals: entries.iter().map(|entry| entry.uri.clone()).collect(),
+                    names: entries.iter().map(|entry| entry.name.clone()).collect(),
+                },
+            );
+        }
         if done == total {
             let text = format!("{done} items moved to Trash");
-            ctx.toasts.add_toast(adw::Toast::new(&text));
+            toast_with_undo(&ctx, &text);
         } else {
             let text = format!("{done} of {total} items moved to Trash");
             ctx.toasts.add_toast(adw::Toast::new(&text));
@@ -1997,6 +3247,8 @@ fn build_column_view(
     selection: &gtk::MultiSelection,
     menu_state: &Rc<dyn Fn() -> Option<context_menu::MenuState>>,
     icons: &Rc<crate::icons::IconSet>,
+    dnd: &Rc<RefCell<Option<Rc<DndHooks>>>>,
+    is_cut: &Rc<dyn Fn(&str) -> bool>,
 ) -> gtk::ColumnView {
     let view = gtk::ColumnView::new(Some(selection.clone()));
     view.set_enable_rubberband(true);
@@ -2004,6 +3256,7 @@ fn build_column_view(
     let name_factory = gtk::SignalListItemFactory::new();
     let name_selection = selection.clone();
     let name_menu = Rc::clone(menu_state);
+    let name_dnd = Rc::clone(dnd);
     let setup_icons = Rc::clone(icons);
     name_factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("list item");
@@ -2021,6 +3274,7 @@ fn build_column_view(
         cell.append(&label);
         item.set_child(Some(&cell));
         context_menu::attach_row_menu(&cell, item, &name_selection, &name_menu);
+        maybe_attach_dnd(&cell, item, &name_dnd);
         let weak_cell = glib::clone::Downgrade::downgrade(&cell);
         let weak_label = glib::clone::Downgrade::downgrade(&label);
         let weak_icon = glib::clone::Downgrade::downgrade(&icon);
@@ -2045,6 +3299,7 @@ fn build_column_view(
         });
     });
     let bind_icons = Rc::clone(icons);
+    let bind_cut = Rc::clone(is_cut);
     name_factory.connect_bind(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("list item");
         let entry = item
@@ -2072,6 +3327,7 @@ fn build_column_view(
             16,
             item.is_selected(),
         );
+        sync_cut(&cell, bind_cut(&entry.uri));
     });
     let name_column = gtk::ColumnViewColumn::new(Some("Name"), Some(name_factory));
     name_column.set_id(Some("name"));
@@ -2080,7 +3336,7 @@ fn build_column_view(
     name_column.set_sorter(Some(&header_sorter()));
     view.append_column(&name_column);
 
-    let size_factory = text_factory(CellKind::Size, selection, menu_state);
+    let size_factory = text_factory(CellKind::Size, selection, menu_state, dnd, is_cut);
     let size_column = gtk::ColumnViewColumn::new(Some("Size"), Some(size_factory));
     size_column.set_id(Some("size"));
     size_column.set_fixed_width(88);
@@ -2088,7 +3344,7 @@ fn build_column_view(
     size_column.set_sorter(Some(&header_sorter()));
     view.append_column(&size_column);
 
-    let date_factory = text_factory(CellKind::Modified, selection, menu_state);
+    let date_factory = text_factory(CellKind::Modified, selection, menu_state, dnd, is_cut);
     let date_column = gtk::ColumnViewColumn::new(Some("Modified"), Some(date_factory));
     date_column.set_id(Some("modified"));
     date_column.set_fixed_width(168);
@@ -2103,6 +3359,19 @@ fn build_column_view(
 
 /// Smallest width of the Name column, so a drag never hides file names.
 const NAME_COLUMN_MIN_WIDTH: i32 = 240;
+
+/// Attach the shared drag source and drop target when the hooks exist.
+/// Cells are bound after the window finishes building, so the hooks are
+/// in place by the time any factory sets a cell up.
+fn maybe_attach_dnd(
+    cell: &gtk::Box,
+    item: &gtk::ListItem,
+    dnd: &Rc<RefCell<Option<Rc<DndHooks>>>>,
+) {
+    if let Some(hooks) = dnd.borrow().clone() {
+        dnd_cell::attach_cell_dnd(cell, item, &hooks);
+    }
+}
 
 /// Placeholder sorter: it makes the header clickable and draws the arrow.
 /// The rows are ordered in `visible_entries`, not by GTK.
@@ -2121,6 +3390,8 @@ fn text_factory(
     kind: CellKind,
     selection: &gtk::MultiSelection,
     menu_state: &Rc<dyn Fn() -> Option<context_menu::MenuState>>,
+    dnd: &Rc<RefCell<Option<Rc<DndHooks>>>>,
+    is_cut: &Rc<dyn Fn(&str) -> bool>,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let align = match kind {
@@ -2133,6 +3404,7 @@ fn text_factory(
     };
     let text_selection = selection.clone();
     let text_menu = Rc::clone(menu_state);
+    let text_dnd = Rc::clone(dnd);
     factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("list item");
         let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -2147,6 +3419,7 @@ fn text_factory(
         cell.append(&label);
         item.set_child(Some(&cell));
         context_menu::attach_row_menu(&cell, item, &text_selection, &text_menu);
+        maybe_attach_dnd(&cell, item, &text_dnd);
         let weak_cell = glib::clone::Downgrade::downgrade(&cell);
         let weak_label = glib::clone::Downgrade::downgrade(&label);
         item.connect_selected_notify(move |item| {
@@ -2155,6 +3428,7 @@ fn text_factory(
             }
         });
     });
+    let bind_cut = Rc::clone(is_cut);
     factory.connect_bind(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("list item");
         let entry = item
@@ -2176,6 +3450,7 @@ fn text_factory(
         };
         label.set_text(&text);
         sync_text_selected(&cell, &label, item.is_selected());
+        sync_cut(&cell, bind_cut(&entry.uri));
     });
     factory
 }

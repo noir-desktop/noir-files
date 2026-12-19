@@ -6,7 +6,7 @@ use glib::BoxedAnyObject;
 use gtk::prelude::*;
 use gtk4 as gtk;
 
-use super::cells::{display_name, item_entry, set_cell_icon, sync_selected};
+use super::cells::{display_name, item_entry, set_cell_icon, sync_cut, sync_selected};
 use super::context_menu;
 use crate::fsmodel::Entry;
 use crate::icons::IconSet;
@@ -17,10 +17,13 @@ pub fn build_grid(
     selection: &gtk::MultiSelection,
     menu_state: &Rc<dyn Fn() -> Option<context_menu::MenuState>>,
     icons: &Rc<IconSet>,
+    dnd: &std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<super::dnd_cell::DndHooks>>>>,
+    is_cut: &Rc<dyn Fn(&str) -> bool>,
 ) -> gtk::GridView {
     let factory = gtk::SignalListItemFactory::new();
     let grid_selection = selection.clone();
     let grid_menu = Rc::clone(menu_state);
+    let grid_dnd = Rc::clone(dnd);
     let setup_icons = Rc::clone(icons);
     factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("grid item");
@@ -44,6 +47,9 @@ pub fn build_grid(
         cell.append(&label);
         item.set_child(Some(&cell));
         context_menu::attach_row_menu(&cell, item, &grid_selection, &grid_menu);
+        if let Some(hooks) = grid_dnd.borrow().clone() {
+            super::dnd_cell::attach_cell_dnd(&cell, item, &hooks);
+        }
         let weak_cell = glib::clone::Downgrade::downgrade(&cell);
         let weak_label = glib::clone::Downgrade::downgrade(&label);
         let weak_icon = glib::clone::Downgrade::downgrade(&icon);
@@ -68,6 +74,7 @@ pub fn build_grid(
         });
     });
     let bind_icons = Rc::clone(icons);
+    let bind_cut = Rc::clone(is_cut);
     factory.connect_bind(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("grid item");
         let entry = item
@@ -95,6 +102,7 @@ pub fn build_grid(
             48,
             item.is_selected(),
         );
+        sync_cut(&cell, bind_cut(&entry.uri));
     });
     let grid = gtk::GridView::new(Some(selection.clone()), Some(factory));
     grid.add_css_class("file-grid");

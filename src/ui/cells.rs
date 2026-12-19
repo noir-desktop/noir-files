@@ -52,6 +52,15 @@ pub fn sync_selected(
     );
 }
 
+/// Dim a cell while its item is on the clipboard for a cut.
+pub fn sync_cut(cell: &gtk::Box, cut: bool) {
+    if cut {
+        cell.add_css_class("cut");
+    } else {
+        cell.remove_css_class("cut");
+    }
+}
+
 /// Entry for a factory item, if it carries one.
 pub fn item_entry(item: &gtk::ListItem) -> Option<Entry> {
     item.item()

@@ -492,6 +492,24 @@ columnview > listview > row > cell:not(:first-child) {
   color: @noir_text;
 }
 
+/* Drop highlight: the selected fill while a drag hovers a valid target. */
+.file-cell.drop-active,
+.grid-cell.drop-active {
+  background-color: @noir_selected;
+  border-radius: 6px;
+}
+
+/* Cut items dim until pasted or replaced on the clipboard. */
+.file-cell.cut,
+.grid-cell.cut {
+  opacity: 0.45;
+}
+
+.sidebar row.drop-active {
+  background-color: @noir_selected;
+  border-radius: 6px;
+}
+
 /* Drag strip on the right edge of the sidebar. */
 .sidebar-handle {
   background: none;

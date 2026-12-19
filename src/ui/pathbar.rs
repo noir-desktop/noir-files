@@ -49,14 +49,7 @@ impl PathBar {
             move |_, _| copied(current_text.borrow().clone())
         });
         group.add_action(&copy);
-        for name in [
-            "new-document-empty",
-            "open-with",
-            "reload",
-            "paste",
-            "paste-link",
-            "properties",
-        ] {
+        for name in ["open-with", "reload", "paste-link", "properties"] {
             group.add_action(&gio::SimpleAction::new(name, None));
         }
 
@@ -176,7 +169,7 @@ fn build_pathbar_menu() -> gio::Menu {
         Some("<Shift><Control>n"),
     ));
     let new_doc_submenu = gio::Menu::new();
-    new_doc_submenu.append(Some("Empty Document"), Some("pathbar.new-document-empty"));
+    new_doc_submenu.append(Some("Empty Document"), Some("win.new-document"));
     create_section.append_submenu(Some("New Document"), &new_doc_submenu);
     create_section.append_item(&path_menu_item("Open With…", "pathbar.open-with", None));
     menu.append_section(None, &create_section);
@@ -189,7 +182,7 @@ fn build_pathbar_menu() -> gio::Menu {
     menu.append_section(None, &selection_section());
 
     let edit_section = gio::Menu::new();
-    edit_section.append_item(&path_menu_item("Paste", "pathbar.paste", None));
+    edit_section.append_item(&path_menu_item("Paste", "win.paste", Some("<Control>v")));
     edit_section.append_item(&path_menu_item("Paste as Link", "pathbar.paste-link", None));
     menu.append_section(None, &edit_section);
 
