@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.4.0](https://github.com/noir-desktop/noir-files/compare/v0.3.0...v0.4.0) (2026-12-19)
+
+
+### Features
+
+* **ui:** add Ctrl+B as a sidebar toggle shortcut ([eaa2b67](https://github.com/noir-desktop/noir-files/commit/eaa2b6779731286e2cf4ade9e71acf3ea3d68e78))
+* **ui:** replace the New folder header button with a search button ([9946d18](https://github.com/noir-desktop/noir-files/commit/9946d180e835cf899e6c35a9a762b643b64f6689))
+* **ui:** show the filter in place of the path bar on Ctrl+F ([694413f](https://github.com/noir-desktop/noir-files/commit/694413f71d421e46c684a74829cc6b1eb41c3855))
+* **ui:** turn the search button into a close button while filtering ([af332a1](https://github.com/noir-desktop/noir-files/commit/af332a11cb0be1460692a7c86d9fdf0c74523af0))
+
+
+### Bug Fixes
+
+* **ui:** clone the title stack for the search button click handler ([bc8480b](https://github.com/noir-desktop/noir-files/commit/bc8480b8b9c73196b3580d95005492449a4ca6c3))
+* **ui:** keep focus on the filter when the close button is clicked ([499e9c1](https://github.com/noir-desktop/noir-files/commit/499e9c1f0d4291b35a6ac3f243f0b5190a4f5a70))
+
 ## [0.3.0](https://github.com/noir-desktop/noir-files/compare/v0.2.0...v0.3.0) (2026-12-19)
 
 
