@@ -21,38 +21,47 @@ use crate::fsmodel::{self, Entry};
 use crate::history::History;
 use crate::ops;
 
-/// Where the main pane points.
+/// Where the main pane points. `Remote` covers server roots opened
+/// from bookmarks (Task 7 fills in mounting) and Trash children.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Location {
     Path(PathBuf),
+    Remote(String),
     Trash,
     Network,
 }
 
 impl Location {
-    fn sidebar_place(&self) -> Option<Place> {
-        match self {
-            Self::Path(path) if *path == glib::home_dir() => Some(Place::Home),
-            Self::Path(path) => Some(Place::Dir(path.clone())),
-            Self::Trash => Some(Place::Trash),
-            Self::Network => Some(Place::Network),
-        }
-    }
-
     pub(crate) fn title(&self) -> String {
         match self {
             Self::Path(path) => path.to_string_lossy().into_owned(),
+            Self::Remote(uri) if uri.starts_with("trash:///") => "Trash".to_string(),
+            // Task 7 replaces this with the password-free server display.
+            Self::Remote(uri) => mask_password(uri),
             Self::Trash => "Trash".to_string(),
             Self::Network => "Network".to_string(),
         }
     }
 
-    /// Parent folder for Backspace. Trash and Network stay put.
+    /// File backing this location, if any.
+    pub(crate) fn file(&self) -> Option<gio::File> {
+        match self {
+            Self::Path(path) => Some(gio::File::for_path(path)),
+            Self::Remote(uri) => Some(gio::File::for_uri(uri)),
+            Self::Trash => Some(gio::File::for_uri("trash:///")),
+            Self::Network => None,
+        }
+    }
+
+    /// Parent folder for Backspace. The Network page stays put.
     fn parent_location(&self) -> Option<Location> {
         match self {
             Self::Path(path) => path
                 .parent()
                 .map(|parent| Location::Path(parent.to_path_buf())),
+            Self::Remote(uri) => gio::File::for_uri(uri)
+                .parent()
+                .map(|parent| Location::Remote(parent.uri().to_string())),
             Self::Trash | Self::Network => None,
         }
     }
@@ -129,12 +138,40 @@ pub fn build(app: &adw::Application) {
     selection.set_autoselect(false);
     selection.set_can_unselect(true);
 
-    let current_location: Rc<dyn Fn() -> Option<Location>> = {
+    // Bookmarks shared by the sidebar, the row menu and the shortcuts.
+    // `None` until the first successful disk read; writes stay blocked
+    // while it is `None` so a failed read is never clobbered.
+    let bookmarks: Rc<RefCell<Option<Vec<crate::bookmarks::Row>>>> =
+        Rc::new(RefCell::new(crate::bookmarks::load().ok()));
+
+    let menu_state: Rc<dyn Fn() -> Option<context_menu::MenuState>> = {
         let state = Rc::clone(&state);
-        Rc::new(move || state.borrow().current())
+        let selection = selection.clone();
+        let bookmarks = Rc::clone(&bookmarks);
+        Rc::new(move || {
+            let borrowed = state.borrow();
+            let location = borrowed.current()?;
+            let selected = selection
+                .selected_item()
+                .and_downcast::<BoxedAnyObject>()
+                .map(|obj| obj.borrow::<Entry>().clone());
+            let bookmarked = selected.as_ref().is_some_and(|entry| {
+                bookmarks.borrow().as_ref().is_some_and(|rows| {
+                    rows.iter().any(|row| match row {
+                        crate::bookmarks::Row::Entry { uri, .. } => *uri == entry.uri,
+                        crate::bookmarks::Row::Other(_) => false,
+                    })
+                })
+            });
+            Some(context_menu::MenuState {
+                location,
+                selected,
+                bookmarked,
+            })
+        })
     };
 
-    let list = build_column_view(&selection, &current_location);
+    let list = build_column_view(&selection, &menu_state);
     let scrolled = gtk::ScrolledWindow::new();
     scrolled.set_child(Some(&list));
     scrolled.set_vexpand(true);
@@ -143,7 +180,7 @@ pub fn build(app: &adw::Application) {
     let network_placeholder = gtk::Label::new(Some("Network arrives in Task 7"));
     network_placeholder.set_vexpand(true);
 
-    let grid = super::grid::build_grid(&selection, &current_location);
+    let grid = super::grid::build_grid(&selection, &menu_state);
     let grid_scrolled = gtk::ScrolledWindow::new();
     grid_scrolled.set_child(Some(&grid));
     grid_scrolled.set_vexpand(true);
@@ -302,6 +339,23 @@ pub fn build(app: &adw::Application) {
     // Sidebar handle shared with the navigate callback for highlighting.
     let sidebar_cell: Rc<RefCell<Option<Sidebar>>> = Rc::new(RefCell::new(None));
 
+    // Pending sidebar bookmark removal, set by right-click.
+    let pending_remove: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+    // Right-click on a bookmark row stashes its uri and opens the menu.
+    let bookmark_menu_handler: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)> = {
+        let pending_remove = Rc::clone(&pending_remove);
+        Rc::new(
+            move |uri: String, row: gtk::ListBoxRow, rect: gtk::gdk::Rectangle| {
+                *pending_remove.borrow_mut() = Some(uri);
+                let popover = gtk::PopoverMenu::from_model(Some(&context_menu::bookmark_menu()));
+                popover.set_parent(&row);
+                popover.set_pointing_to(Some(&rect));
+                popover.popup();
+            },
+        )
+    };
+
     // Shared navigation callbacks: `navigate` records history,
     // `go` moves inside it (Back/Forward buttons).
     let context = || NavContext {
@@ -319,6 +373,8 @@ pub fn build(app: &adw::Application) {
         pill_detail: pill_detail.clone(),
         empty: empty.clone(),
         new_folder: new_folder.clone(),
+        bookmarks: Rc::clone(&bookmarks),
+        bookmark_menu: Rc::clone(&bookmark_menu_handler),
         sidebar_cell: Rc::clone(&sidebar_cell),
     };
     let navigate: Rc<dyn Fn(Location)> = Rc::new({
@@ -418,21 +474,59 @@ pub fn build(app: &adw::Application) {
         window.add_controller(controller);
     }
 
-    // Sidebar needs the toast overlay: keep one clone for its About item.
+    // Sidebar: places navigate, missing bookmarks warn, About toasts.
     let sidebar = {
-        let toasts = toasts.clone();
         let navigate = Rc::clone(&navigate);
+        let missing_toasts = toasts.clone();
+        let about_toasts = toasts.clone();
         Sidebar::new(
-            Rc::new(move |place| {
-                navigate(place_location(&place));
+            Rc::new(move |location| {
+                navigate(location);
             }),
             Rc::new(move || {
-                toasts.add_toast(adw::Toast::new("noir-files POC, Task 2"));
+                missing_toasts.add_toast(adw::Toast::new("Folder not found"));
+            }),
+            Rc::new(move || {
+                about_toasts.add_toast(adw::Toast::new("noir-files POC, Task 6"));
             }),
         )
     };
     *sidebar_cell.borrow_mut() = Some(sidebar.clone());
     split.set_sidebar(Some(&sidebar.widget));
+
+    sync_sidebar(
+        &sidebar,
+        &bookmarks,
+        &bookmark_menu_handler,
+        &Location::Path(crate::places::home_dir()),
+    );
+    sidebar.attach_bookmark_menu(Rc::clone(&bookmark_menu_handler));
+
+    // Reload the sidebar when the bookmarks file changes outside the app.
+    {
+        let file = gio::File::for_path(crate::bookmarks::file_path());
+        if let Ok(monitor) = file.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        {
+            // The callback owns a clone, keeping the monitor alive.
+            let watched = monitor.clone();
+            let bookmarks = Rc::clone(&bookmarks);
+            let sidebar_cell = Rc::clone(&sidebar_cell);
+            let state = Rc::clone(&state);
+            let bookmark_menu_handler = Rc::clone(&bookmark_menu_handler);
+            monitor.connect_changed(move |_, _, _, _| {
+                let _ = &watched;
+                if let Ok(rows) = crate::bookmarks::load() {
+                    *bookmarks.borrow_mut() = Some(rows);
+                    let current = state.borrow().current();
+                    if let (Some(sidebar), Some(current)) =
+                        (sidebar_cell.borrow().as_ref(), current)
+                    {
+                        sync_sidebar(sidebar, &bookmarks, &bookmark_menu_handler, &current);
+                    }
+                }
+            });
+        }
+    }
     split.set_content(Some(&main_pane));
 
     // File operations: menu items and their shortcuts share actions.
@@ -494,6 +588,49 @@ pub fn build(app: &adw::Application) {
         window.add_action(&new);
 
         let ctx = context();
+        let add_bookmark = gio::SimpleAction::new("add-bookmark", None);
+        add_bookmark.connect_activate(move |_, _| {
+            if let Some((_, entry)) = writable_target(&ctx)
+                && entry.is_dir
+            {
+                let uri = entry.uri.clone();
+                modify_bookmarks(&ctx, |rows| crate::bookmarks::add(rows, &uri));
+            }
+        });
+        window.add_action(&add_bookmark);
+
+        let ctx = context();
+        let remove_bookmark = gio::SimpleAction::new("remove-bookmark", None);
+        remove_bookmark.connect_activate(move |_, _| {
+            if let Some((_, entry)) = writable_target(&ctx)
+                && entry.is_dir
+            {
+                let uri = entry.uri.clone();
+                modify_bookmarks(&ctx, |rows| crate::bookmarks::remove(rows, &uri));
+            }
+        });
+        window.add_action(&remove_bookmark);
+
+        let ctx = context();
+        let toggle_folder = gio::SimpleAction::new("toggle-folder-bookmark", None);
+        toggle_folder.connect_activate(move |_, _| {
+            if let Some(Location::Path(path)) = ctx.state.borrow().current() {
+                let uri = gio::File::for_path(path).uri().to_string();
+                modify_bookmarks(&ctx, |rows| crate::bookmarks::add(rows, &uri));
+            }
+        });
+        window.add_action(&toggle_folder);
+
+        let ctx = context();
+        let remove_sidebar = gio::SimpleAction::new("remove-sidebar-bookmark", None);
+        remove_sidebar.connect_activate(move |_, _| {
+            if let Some(uri) = pending_remove.borrow().clone() {
+                modify_bookmarks(&ctx, |rows| crate::bookmarks::remove(rows, &uri));
+            }
+        });
+        window.add_action(&remove_sidebar);
+
+        let ctx = context();
         let window_clone = window.clone();
         new_folder.connect_clicked(move |_| {
             new_folder_flow(&ctx, &window_clone);
@@ -503,6 +640,7 @@ pub fn build(app: &adw::Application) {
         gtk_app.set_accels_for_action("win.rename-selection", &["F2"]);
         gtk_app.set_accels_for_action("win.trash-selection", &["Delete"]);
         gtk_app.set_accels_for_action("win.new-folder", &["<Control><Shift>n"]);
+        gtk_app.set_accels_for_action("win.toggle-folder-bookmark", &["<Control>d"]);
     }
 
     // Open folders on double-click or Enter; files open in the default app.
@@ -546,14 +684,11 @@ struct ActivateContext {
 fn activate_position(ctx: &ActivateContext, position: u32) {
     let entry = selected_entry(&ctx.state, &ctx.store, position);
     match entry {
-        Some(entry) if entry.is_dir => {
-            if let Some(path) = gio::File::for_uri(&entry.uri).path() {
-                (ctx.navigate)(Location::Path(path));
-            } else {
-                ctx.toasts
-                    .add_toast(adw::Toast::new("Cannot open this file"));
-            }
-        }
+        Some(entry) if entry.is_dir => match gio::File::for_uri(&entry.uri).path() {
+            Some(path) => (ctx.navigate)(Location::Path(path)),
+            // Server and Trash children have no local path.
+            None => (ctx.navigate)(Location::Remote(entry.uri)),
+        },
         Some(entry) => open_file(&ctx.toasts, &entry),
         None => {}
     }
@@ -576,7 +711,72 @@ struct NavContext {
     pill_detail: gtk::Label,
     empty: gtk::Label,
     new_folder: gtk::Button,
+    bookmarks: Rc<RefCell<Option<Vec<crate::bookmarks::Row>>>>,
+    bookmark_menu: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
     sidebar_cell: Rc<RefCell<Option<Sidebar>>>,
+}
+
+/// Bookmark rows for the sidebar: uri plus display label.
+fn bookmark_items(rows: &Option<Vec<crate::bookmarks::Row>>) -> Vec<(String, String)> {
+    let home = crate::places::home_dir();
+    rows.as_ref()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| match row {
+                    crate::bookmarks::Row::Entry { uri, label } => Some((
+                        uri.clone(),
+                        crate::bookmarks::display_label(uri, label.as_deref(), &home),
+                    )),
+                    crate::bookmarks::Row::Other(_) => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Rebuild bookmark rows and reattach their menu, highlighting `current`.
+fn sync_sidebar(
+    sidebar: &Sidebar,
+    bookmarks: &Rc<RefCell<Option<Vec<crate::bookmarks::Row>>>>,
+    menu: &Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
+    current: &Location,
+) {
+    sidebar.refresh(&bookmark_items(&bookmarks.borrow()), current);
+    sidebar.attach_bookmark_menu(Rc::clone(menu));
+}
+
+/// Rebuild bookmark rows from the context after an edit or a reload.
+fn sync_sidebar_ctx(ctx: &NavContext) {
+    if let (Some(sidebar), Some(current)) = (
+        ctx.sidebar_cell.borrow().as_ref(),
+        ctx.state.borrow().current(),
+    ) {
+        sync_sidebar(sidebar, &ctx.bookmarks, &ctx.bookmark_menu, &current);
+    }
+}
+
+/// Apply a bookmark edit, persist it and refresh the sidebar.
+/// With no successful read on record, nothing is written.
+fn modify_bookmarks(ctx: &NavContext, op: impl FnOnce(&mut Vec<crate::bookmarks::Row>) -> bool) {
+    let snapshot = match ctx.bookmarks.borrow_mut().as_mut() {
+        Some(rows) => {
+            if !op(rows) {
+                return;
+            }
+            rows.clone()
+        }
+        None => {
+            ctx.toasts
+                .add_toast(adw::Toast::new("Could not save bookmarks"));
+            return;
+        }
+    };
+    match crate::bookmarks::save(&snapshot) {
+        Ok(()) => sync_sidebar_ctx(ctx),
+        Err(_) => ctx
+            .toasts
+            .add_toast(adw::Toast::new("Could not save bookmarks")),
+    }
 }
 
 /// Repopulate the store from the filtered entries and toggle the
@@ -612,7 +812,17 @@ fn sync_pill(ctx: &NavContext) {
     }
 }
 
-fn place_location(place: &Place) -> Location {
+/// Canonical file URI for highlight comparisons.
+pub(crate) fn location_uri(location: &Location) -> Option<String> {
+    match location {
+        Location::Path(path) => Some(gio::File::for_path(path).uri().to_string()),
+        Location::Remote(uri) => Some(uri.clone()),
+        Location::Trash => Some("trash:///".to_string()),
+        Location::Network => None,
+    }
+}
+
+pub(crate) fn place_location(place: &Place) -> Location {
     match place {
         Place::Home => Location::Path(crate::places::home_dir()),
         Place::Dir(path) => Location::Path(path.clone()),
@@ -649,8 +859,7 @@ fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
     ctx.selection.set_selected(gtk::INVALID_LIST_POSITION);
     ctx.pill.set_visible(false);
     // New folder only exists outside the Trash (and Network).
-    ctx.new_folder
-        .set_sensitive(matches!(location, Location::Path(_)));
+    ctx.new_folder.set_sensitive(allows_ops(&location));
     if record {
         ctx.state.borrow_mut().history.push(location.clone());
     }
@@ -666,19 +875,13 @@ fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
         Rc::new(move |destination: Location| navigate_to(&ctx, destination, true))
             as Rc<dyn Fn(Location)>
     });
-    if let Some(sidebar) = ctx.sidebar_cell.borrow().as_ref()
-        && let Some(place) = location.sidebar_place()
-    {
-        sidebar.set_active(&place);
+    if let Some(sidebar) = ctx.sidebar_cell.borrow().as_ref() {
+        sidebar.set_active_location(&location);
     }
 
-    let file = match &location {
-        Location::Path(path) => gio::File::for_path(path),
-        Location::Trash => gio::File::for_uri("trash:///"),
-        Location::Network => {
-            ctx.stack.set_visible_child_name("network");
-            return;
-        }
+    let Some(file) = location.file() else {
+        ctx.stack.set_visible_child_name("network");
+        return;
     };
     let page = ctx.state.borrow().files_page().to_string();
     ctx.stack.set_visible_child_name(&page);
@@ -716,14 +919,43 @@ fn selected_entry_ctx(ctx: &NavContext) -> Option<Entry> {
         .map(|obj| obj.borrow::<Entry>().clone())
 }
 
+/// Operations (rename, copy, move, trash) are valid on local folders
+/// and mounted remotes, never in the Trash or on the Network page.
+pub(crate) fn allows_ops(location: &Location) -> bool {
+    match location {
+        Location::Path(_) => true,
+        Location::Remote(uri) => !uri.starts_with("trash:///"),
+        Location::Trash | Location::Network => false,
+    }
+}
+
 /// Sibling names for validation, plus the current local folder.
-fn writable_target(ctx: &NavContext) -> Option<(PathBuf, Entry)> {
+fn writable_target(ctx: &NavContext) -> Option<(gio::File, Entry)> {
     let state = ctx.state.borrow();
-    let Location::Path(dir) = state.current()? else {
+    let current = state.current()?;
+    if !allows_ops(&current) {
         return None;
-    };
+    }
+    let dir = current.file()?;
     let entry = selected_entry_ctx(ctx)?;
     Some((dir, entry))
+}
+
+/// `sftp://user:secret@host/x` renders as `sftp://user@host/x`.
+/// URIs without user info render unchanged.
+fn mask_password(uri: &str) -> String {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return uri.to_string();
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, rest)) => (authority, format!("/{rest}")),
+        None => (rest, String::new()),
+    };
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return uri.to_string();
+    };
+    let user = userinfo.split(':').next().unwrap_or(userinfo);
+    format!("{scheme}://{user}@{host}{path}")
 }
 
 fn sibling_names(ctx: &NavContext) -> Vec<String> {
@@ -745,19 +977,11 @@ fn op_error(what: &str, err: &glib::Error) -> String {
     }
 }
 
-fn location_file(location: &Location) -> Option<gio::File> {
-    match location {
-        Location::Path(path) => Some(gio::File::for_path(path)),
-        Location::Trash => Some(gio::File::for_uri("trash:///")),
-        Location::Network => None,
-    }
-}
-
 /// Reload the current folder, selecting `select_uri` afterwards.
 fn reload_selecting(ctx: &NavContext, select_uri: Option<String>) {
     let current = ctx.state.borrow().current();
     let Some(location) = current else { return };
-    let Some(file) = location_file(&location) else {
+    let Some(file) = location.file() else {
         return;
     };
     let ctx = ctx.clone();
@@ -793,12 +1017,14 @@ fn reload_selecting(ctx: &NavContext, select_uri: Option<String>) {
 
 /// Create a folder in the current directory.
 fn new_folder_flow(ctx: &NavContext, window: &adw::ApplicationWindow) {
-    if !matches!(ctx.state.borrow().current(), Some(Location::Path(_))) {
+    let Some(current) = ctx.state.borrow().current() else {
+        return;
+    };
+    if !allows_ops(&current) {
         return;
     }
-    let dir = match ctx.state.borrow().current() {
-        Some(Location::Path(dir)) => dir,
-        _ => return,
+    let Some(dir) = current.file() else {
+        return;
     };
     let siblings = sibling_names(ctx);
     let ctx = ctx.clone();
@@ -808,7 +1034,7 @@ fn new_folder_flow(ctx: &NavContext, window: &adw::ApplicationWindow) {
         else {
             return;
         };
-        let target = gio::File::for_path(dir.join(&name));
+        let target = dir.child(&name);
         match target.make_directory_future(glib::Priority::DEFAULT).await {
             Ok(()) => reload_selecting(&ctx, Some(target.uri().to_string())),
             Err(err) => ctx
@@ -1029,13 +1255,13 @@ fn now_unix() -> i64 {
 
 fn build_column_view(
     selection: &gtk::SingleSelection,
-    current: &Rc<dyn Fn() -> Option<Location>>,
+    menu_state: &Rc<dyn Fn() -> Option<context_menu::MenuState>>,
 ) -> gtk::ColumnView {
     let view = gtk::ColumnView::new(Some(selection.clone()));
 
     let name_factory = gtk::SignalListItemFactory::new();
     let name_selection = selection.clone();
-    let name_current = Rc::clone(current);
+    let name_menu = Rc::clone(menu_state);
     name_factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("list item");
         let cell = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -1050,7 +1276,7 @@ fn build_column_view(
         cell.append(&icon);
         cell.append(&label);
         item.set_child(Some(&cell));
-        context_menu::attach_row_menu(&cell, item, &name_selection, &name_current);
+        context_menu::attach_row_menu(&cell, item, &name_selection, &name_menu);
         let weak_cell = glib::clone::Downgrade::downgrade(&cell);
         let weak_label = glib::clone::Downgrade::downgrade(&label);
         item.connect_selected_notify(move |item| {
@@ -1083,12 +1309,12 @@ fn build_column_view(
     name_column.set_expand(true);
     view.append_column(&name_column);
 
-    let size_factory = text_factory(CellKind::Size, selection, current);
+    let size_factory = text_factory(CellKind::Size, selection, menu_state);
     let size_column = gtk::ColumnViewColumn::new(Some("Size"), Some(size_factory));
     size_column.set_fixed_width(88);
     view.append_column(&size_column);
 
-    let date_factory = text_factory(CellKind::Modified, selection, current);
+    let date_factory = text_factory(CellKind::Modified, selection, menu_state);
     let date_column = gtk::ColumnViewColumn::new(Some("Modified"), Some(date_factory));
     date_column.set_fixed_width(168);
     view.append_column(&date_column);
@@ -1106,7 +1332,7 @@ enum CellKind {
 fn text_factory(
     kind: CellKind,
     selection: &gtk::SingleSelection,
-    current: &Rc<dyn Fn() -> Option<Location>>,
+    menu_state: &Rc<dyn Fn() -> Option<context_menu::MenuState>>,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let align = match kind {
@@ -1114,7 +1340,7 @@ fn text_factory(
         CellKind::Modified => gtk::Align::Start,
     };
     let text_selection = selection.clone();
-    let text_current = Rc::clone(current);
+    let text_menu = Rc::clone(menu_state);
     factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("list item");
         let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -1127,7 +1353,7 @@ fn text_factory(
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         cell.append(&label);
         item.set_child(Some(&cell));
-        context_menu::attach_row_menu(&cell, item, &text_selection, &text_current);
+        context_menu::attach_row_menu(&cell, item, &text_selection, &text_menu);
         let weak_cell = glib::clone::Downgrade::downgrade(&cell);
         let weak_label = glib::clone::Downgrade::downgrade(&label);
         item.connect_selected_notify(move |item| {

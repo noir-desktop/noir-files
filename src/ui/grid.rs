@@ -8,18 +8,17 @@ use gtk4 as gtk;
 
 use super::cells::{display_name, set_cell_icon, sync_selected};
 use super::context_menu;
-use super::window::Location;
 use crate::fsmodel::Entry;
 
 /// Grid view over the same `SingleSelection` as the list: same model,
 /// same filter, same selection, no reload when switching views.
 pub fn build_grid(
     selection: &gtk::SingleSelection,
-    current: &Rc<dyn Fn() -> Option<Location>>,
+    menu_state: &Rc<dyn Fn() -> Option<context_menu::MenuState>>,
 ) -> gtk::GridView {
     let factory = gtk::SignalListItemFactory::new();
     let grid_selection = selection.clone();
-    let grid_current = Rc::clone(current);
+    let grid_menu = Rc::clone(menu_state);
     factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("grid item");
         let cell = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -38,7 +37,7 @@ pub fn build_grid(
         cell.append(&icon);
         cell.append(&label);
         item.set_child(Some(&cell));
-        context_menu::attach_row_menu(&cell, item, &grid_selection, &grid_current);
+        context_menu::attach_row_menu(&cell, item, &grid_selection, &grid_menu);
         let weak_cell = glib::clone::Downgrade::downgrade(&cell);
         let weak_label = glib::clone::Downgrade::downgrade(&label);
         item.connect_selected_notify(move |item| {

@@ -1,6 +1,6 @@
-//! Full-height sidebar: header with title and menu plus the place list.
+//! Full-height sidebar: header with title and menu plus places and bookmarks.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -38,12 +38,15 @@ impl Place {
     }
 }
 
-/// Special folders that exist on disk: Desktop, Documents, Downloads, ...
-fn existing_special_dirs() -> Vec<PathBuf> {
-    crate::places::special_dirs()
-        .into_iter()
-        .map(|dir| dir.path)
-        .collect()
+/// One rendered sidebar row.
+#[derive(Debug, Clone)]
+enum Target {
+    Place(Place),
+    /// Bookmark with its file URI, display label and missing flag.
+    Bookmark {
+        uri: String,
+        label: String,
+    },
 }
 
 /// Sidebar widget plus programmatic selection.
@@ -52,13 +55,18 @@ pub struct Sidebar {
     /// Root widget to pack into the window.
     pub widget: gtk::Box,
     list: gtk::ListBox,
-    rows: Vec<(gtk::ListBoxRow, Place)>,
+    rows: Rc<RefCell<Vec<(gtk::ListBoxRow, Target)>>>,
     updating: Rc<Cell<bool>>,
 }
 
 impl Sidebar {
-    /// Build the sidebar. `on_select` runs on user row activation.
-    pub fn new(on_select: Rc<dyn Fn(Place)>, about: Rc<dyn Fn()>) -> Self {
+    /// Build the sidebar. `on_select` runs on user row activation,
+    /// `on_missing` when a bookmark target no longer exists.
+    pub fn new(
+        on_select: Rc<dyn Fn(super::window::Location)>,
+        on_missing: Rc<dyn Fn()>,
+        about: Rc<dyn Fn()>,
+    ) -> Self {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         widget.add_css_class("sidebar");
         widget.set_size_request(232, -1);
@@ -72,7 +80,8 @@ impl Sidebar {
         title.set_margin_start(20);
         header.append(&title);
 
-        let menu = gio_menu();
+        let menu = gio::Menu::new();
+        menu.append(Some("About noir-files"), Some("sidebar.about"));
         let menu_button = gtk::MenuButton::new();
         menu_button.set_icon_name("open-menu-symbolic");
         menu_button.set_menu_model(Some(&menu));
@@ -98,27 +107,29 @@ impl Sidebar {
         list.set_selection_mode(gtk::SelectionMode::Single);
         scrolled.set_child(Some(&list));
 
-        let mut rows = Vec::new();
-        let mut places = vec![Place::Home, Place::Network, Place::Trash];
-        places.extend(existing_special_dirs().into_iter().map(Place::Dir));
-        for place in places {
-            let row = place_row(&place);
-            list.append(&row);
-            rows.push((row, place));
-        }
-
+        let rows: Rc<RefCell<Vec<(gtk::ListBoxRow, Target)>>> = Rc::new(RefCell::new(Vec::new()));
         let updating = Rc::new(Cell::new(false));
         {
-            let rows = rows.clone();
+            let rows = Rc::clone(&rows);
             let updating = Rc::clone(&updating);
             list.connect_row_selected(move |_, row| {
                 if updating.get() {
                     return;
                 }
-                if let Some(selected) = row
-                    && let Some((_, place)) = rows.iter().find(|(r, _)| r == selected)
-                {
-                    on_select(place.clone());
+                let Some(selected) = row else { return };
+                let rows = rows.borrow();
+                let Some((_, target)) = rows.iter().find(|(r, _)| r == selected) else {
+                    return;
+                };
+                match target {
+                    Target::Place(place) => on_select(place_location(place)),
+                    Target::Bookmark { uri, .. } => {
+                        if let Some(location) = bookmark_location(uri) {
+                            on_select(location);
+                        } else {
+                            on_missing();
+                        }
+                    }
                 }
             });
         }
@@ -131,35 +142,154 @@ impl Sidebar {
         }
     }
 
-    /// Highlight the row matching `place` without firing the callback.
-    pub fn set_active(&self, place: &Place) {
+    /// Rebuild places and bookmark rows, highlighting `current`.
+    pub fn refresh(&self, bookmarks: &[(String, String)], current: &super::window::Location) {
         self.updating.set(true);
-        if let Some((row, _)) = self.rows.iter().find(|(_, p)| p == place) {
-            self.list.select_row(Some(row));
+        while let Some(child) = self.list.first_child() {
+            self.list.remove(&child);
+        }
+        {
+            let mut rows = self.rows.borrow_mut();
+            rows.clear();
+
+            let mut targets = vec![
+                Target::Place(Place::Home),
+                Target::Place(Place::Network),
+                Target::Place(Place::Trash),
+            ];
+            targets.extend(
+                crate::places::special_dirs()
+                    .into_iter()
+                    .map(|dir| Target::Place(Place::Dir(dir.path))),
+            );
+            for (uri, label) in bookmarks {
+                targets.push(Target::Bookmark {
+                    uri: uri.clone(),
+                    label: label.clone(),
+                });
+            }
+
+            let home = crate::places::home_dir();
+            for target in targets {
+                let (label, icon, dim) = match &target {
+                    Target::Place(place) => (place.label(), place.icon_name().to_string(), false),
+                    Target::Bookmark { uri, label } => {
+                        let icon = if uri.starts_with("file://") {
+                            "folder-symbolic"
+                        } else {
+                            "network-server-symbolic"
+                        };
+                        let missing = is_missing_bookmark(uri, &home);
+                        (label.clone(), icon.to_string(), missing)
+                    }
+                };
+                let row = self.place_row(&label, &icon, dim);
+                self.list.append(&row);
+                rows.push((row, target));
+            }
+        }
+
+        self.updating.set(false);
+        self.set_active_location(current);
+    }
+
+    /// Highlight the row matching `current` without firing the callback.
+    pub fn set_active_location(&self, current: &super::window::Location) {
+        self.updating.set(true);
+        let current_uri = super::window::location_uri(current);
+        for (row, target) in self.rows.borrow().iter() {
+            let active = match target {
+                Target::Place(place) => super::window::place_location(place) == *current,
+                Target::Bookmark { uri, .. } => Some(uri) == current_uri.as_ref(),
+            };
+            if active {
+                self.list.select_row(Some(row));
+                break;
+            }
         }
         self.updating.set(false);
     }
+
+    /// Right-click on a bookmark row selects it and opens the remove
+    /// menu. Window wires the uri through its pending-remove cell.
+    pub fn attach_bookmark_menu(
+        &self,
+        on_menu: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)>,
+    ) {
+        for (row, target) in self.rows.borrow().iter() {
+            if let Target::Bookmark { uri, .. } = target {
+                let press = gtk::GestureClick::new();
+                press.set_button(3);
+                press.connect_pressed({
+                    let row = row.clone();
+                    let uri = uri.clone();
+                    let on_menu = Rc::clone(&on_menu);
+                    move |gesture, _pressed, x, y| {
+                        gesture.set_state(gtk::EventSequenceState::Claimed);
+                        on_menu(
+                            uri.clone(),
+                            row.clone(),
+                            gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1),
+                        );
+                    }
+                });
+                row.add_controller(press);
+            }
+        }
+    }
+
+    fn place_row(&self, label: &str, icon_name: &str, dim: bool) -> gtk::ListBoxRow {
+        let row = gtk::ListBoxRow::new();
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let icon = gtk::Image::from_icon_name(icon_name);
+        icon.set_pixel_size(16);
+        icon.add_css_class("place-icon");
+        let label_widget = gtk::Label::new(Some(label));
+        label_widget.set_xalign(0.0);
+        label_widget.set_hexpand(true);
+        label_widget.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        if dim {
+            label_widget.add_css_class("dim");
+        }
+        content.append(&icon);
+        content.append(&label_widget);
+        row.set_child(Some(&content));
+        row.set_tooltip_text(Some(label));
+        row
+    }
 }
 
-fn place_row(place: &Place) -> gtk::ListBoxRow {
-    let row = gtk::ListBoxRow::new();
-    let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    let icon = gtk::Image::from_icon_name(place.icon_name());
-    icon.set_pixel_size(16);
-    icon.add_css_class("place-icon");
-    let label = gtk::Label::new(Some(&place.label()));
-    label.set_xalign(0.0);
-    label.set_hexpand(true);
-    label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    content.append(&icon);
-    content.append(&label);
-    row.set_child(Some(&content));
-    row.set_tooltip_text(Some(&place.label()));
-    row
+fn place_location(place: &Place) -> super::window::Location {
+    match place {
+        Place::Home => super::window::Location::Path(crate::places::home_dir()),
+        Place::Dir(path) => super::window::Location::Path(path.clone()),
+        Place::Trash => super::window::Location::Trash,
+        Place::Network => super::window::Location::Network,
+    }
 }
 
-fn gio_menu() -> gio::Menu {
-    let menu = gio::Menu::new();
-    menu.append(Some("About noir-files"), Some("sidebar.about"));
-    menu
+/// Bookmark click target: existing local folders navigate, network
+/// URIs open as remotes, missing locals report through `on_missing`.
+fn bookmark_location(uri: &str) -> Option<super::window::Location> {
+    let file = gio::File::for_uri(uri);
+    if file.uri_scheme().as_deref() == Some("file") {
+        let path = file.path()?;
+        if path.is_dir() {
+            return Some(super::window::Location::Path(path));
+        }
+        return None;
+    }
+    Some(super::window::Location::Remote(uri.to_string()))
+}
+
+/// Whether a local bookmark target no longer exists on disk.
+fn is_missing_bookmark(uri: &str, _home: &std::path::Path) -> bool {
+    let file = gio::File::for_uri(uri);
+    if file.uri_scheme().as_deref() != Some("file") {
+        return false;
+    }
+    match file.path() {
+        Some(path) => !path.is_dir(),
+        None => true,
+    }
 }

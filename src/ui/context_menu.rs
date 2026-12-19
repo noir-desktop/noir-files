@@ -5,7 +5,59 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk4 as gtk;
 
-use super::window::Location;
+use super::window::{Location, allows_ops};
+use crate::fsmodel::Entry;
+
+/// What the row menu needs: where we are, what is selected, and
+/// whether that selection is already bookmarked.
+pub struct MenuState {
+    pub location: Location,
+    pub selected: Option<Entry>,
+    pub bookmarked: bool,
+}
+
+/// Menu for a selected row: full operations on writable locations,
+/// Open only inside the Trash and on the Network page.
+pub fn file_menu(state: &MenuState) -> gio::Menu {
+    let menu = gio::Menu::new();
+    menu.append(Some("Open"), Some("win.open-selection"));
+    if allows_ops(&state.location) {
+        menu.append(Some("Rename…"), Some("win.rename-selection"));
+        menu.append(Some("Copy to…"), Some("win.copy-to-selection"));
+        menu.append(Some("Move to…"), Some("win.move-to-selection"));
+        if let Some(entry) = &state.selected
+            && entry.is_dir
+        {
+            if state.bookmarked {
+                menu.append(Some("Remove from Bookmarks"), Some("win.remove-bookmark"));
+            } else {
+                menu.append(Some("Add to Bookmarks"), Some("win.add-bookmark"));
+            }
+        }
+        let destructive = gio::Menu::new();
+        destructive.append(Some("Move to Trash"), Some("win.trash-selection"));
+        menu.append_section(None, &destructive);
+    }
+    menu
+}
+
+/// Single-item menu for a sidebar bookmark row.
+pub fn bookmark_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+    menu.append(
+        Some("Remove from Bookmarks"),
+        Some("win.remove-sidebar-bookmark"),
+    );
+    menu
+}
+
+/// Show the row menu anchored at `rect` inside `parent`.
+pub fn popup(parent: &impl IsA<gtk::Widget>, rect: &gtk::gdk::Rectangle, state: &MenuState) {
+    let popover = gtk::PopoverMenu::from_model(Some(&file_menu(state)));
+    popover.set_parent(parent);
+    popover.set_pointing_to(Some(rect));
+    popover.popup();
+}
 
 /// Attach right-click and Menu-key handling to a row cell. The row is
 /// selected first, then the menu opens anchored at the pointer or the
@@ -14,7 +66,7 @@ pub fn attach_row_menu(
     cell: &gtk::Box,
     item: &gtk::ListItem,
     selection: &gtk::SingleSelection,
-    current: &Rc<dyn Fn() -> Option<Location>>,
+    menu_state: &Rc<dyn Fn() -> Option<MenuState>>,
 ) {
     let press = gtk::GestureClick::new();
     press.set_button(3);
@@ -22,13 +74,13 @@ pub fn attach_row_menu(
         let cell = cell.clone();
         let item = item.clone();
         let selection = selection.clone();
-        let current = Rc::clone(current);
+        let menu_state = Rc::clone(menu_state);
         move |gesture, _pressed, x, y| {
             gesture.set_state(gtk::EventSequenceState::Claimed);
             selection.set_selected(item.position());
-            if let Some(location) = current() {
+            if let Some(state) = menu_state() {
                 let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
-                popup(&cell, &rect, &location);
+                popup(&cell, &rect, &state);
             }
         }
     });
@@ -38,12 +90,12 @@ pub fn attach_row_menu(
         let cell = cell.clone();
         let item = item.clone();
         let selection = selection.clone();
-        let current = Rc::clone(current);
+        let menu_state = Rc::clone(menu_state);
         move |widget, _| {
             selection.set_selected(item.position());
-            if let Some(location) = current() {
+            if let Some(state) = menu_state() {
                 let rect = gtk::gdk::Rectangle::new(widget.width() / 2, widget.height() / 2, 1, 1);
-                popup(&cell, &rect, &location);
+                popup(&cell, &rect, &state);
             }
             glib::Propagation::Stop
         }
@@ -57,28 +109,4 @@ pub fn attach_row_menu(
         ));
     }
     cell.add_controller(keys);
-}
-
-/// Menu for a selected row: full operations on local folders,
-/// Open only inside the Trash.
-pub fn file_menu(location: &Location) -> gio::Menu {
-    let menu = gio::Menu::new();
-    menu.append(Some("Open"), Some("win.open-selection"));
-    if matches!(location, Location::Path(_)) {
-        menu.append(Some("Rename…"), Some("win.rename-selection"));
-        menu.append(Some("Copy to…"), Some("win.copy-to-selection"));
-        menu.append(Some("Move to…"), Some("win.move-to-selection"));
-        let destructive = gio::Menu::new();
-        destructive.append(Some("Move to Trash"), Some("win.trash-selection"));
-        menu.append_section(None, &destructive);
-    }
-    menu
-}
-
-/// Show the row menu anchored at `rect` inside `parent`.
-pub fn popup(parent: &impl IsA<gtk::Widget>, rect: &gtk::gdk::Rectangle, location: &Location) {
-    let popover = gtk::PopoverMenu::from_model(Some(&file_menu(location)));
-    popover.set_parent(parent);
-    popover.set_pointing_to(Some(rect));
-    popover.popup();
 }
