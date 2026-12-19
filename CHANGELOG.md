@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.0](https://github.com/noir-desktop/noir-files/compare/v0.2.0...v0.3.0) (2026-12-19)
+
+
+### Features
+
+* **packaging:** install the desktop entry and icon with a user install script ([0693609](https://github.com/noir-desktop/noir-files/commit/06936098052cb6cda545ad719df4aee6920a3ffb))
+* **ui:** toggle and resize the left sidebar ([848a644](https://github.com/noir-desktop/noir-files/commit/848a644ec59717428b442b5f3ad2e1aab91dc71f))
+
+
+### Bug Fixes
+
+* **ui:** keep the font weight unchanged when an item is selected ([d6a1ffb](https://github.com/noir-desktop/noir-files/commit/d6a1ffb7d9cf49bebe55454b3013b7c6326f46a8))
+
 ## [0.2.0](https://github.com/noir-desktop/noir-files/compare/v0.1.0...v0.2.0) (2026-12-19)
 
 
