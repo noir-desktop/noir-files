@@ -36,6 +36,53 @@ pub fn validate_name(name: &str, existing: &[&str]) -> Result<(), NameError> {
     Ok(())
 }
 
+/// Copy name for pasting `name` into a folder whose names are `existing`.
+/// Keeps the extension: `a.txt` becomes `a (copy).txt`, then `a (copy 2).txt`.
+/// A name with no clash returns unchanged.
+pub fn copy_name(name: &str, existing: &[&str]) -> String {
+    if !existing.contains(&name) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], Some(&name[dot + 1..])),
+        _ => (name, None),
+    };
+    let candidate = |n: u32| {
+        let stemmed = if n == 1 {
+            format!("{stem} (copy)")
+        } else {
+            format!("{stem} (copy {n})")
+        };
+        match ext {
+            Some(ext) => format!("{stemmed}.{ext}"),
+            None => stemmed,
+        }
+    };
+    let mut n = 1;
+    loop {
+        let next = candidate(n);
+        if !existing.iter().any(|taken| *taken == next) {
+            return next;
+        }
+        n += 1;
+    }
+}
+
+/// Unique name for a new document: `New Document`, `New Document (2)`, ...
+pub fn unique_name(base: &str, existing: &[&str]) -> String {
+    if !existing.contains(&base) {
+        return base.to_string();
+    }
+    let mut n = 2;
+    loop {
+        let next = format!("{base} ({n})");
+        if !existing.iter().any(|taken| *taken == next) {
+            return next;
+        }
+        n += 1;
+    }
+}
+
 /// Destination path for a copy/move, or `Exists` when taken.
 pub fn unique_target(dest_dir: &Path, name: &str) -> Result<PathBuf, NameError> {
     let target = dest_dir.join(name);
@@ -66,6 +113,35 @@ mod tests {
             Err(NameError::Exists)
         );
         assert_eq!(validate_name("Taken", &["taken"]), Ok(()));
+    }
+
+    #[test]
+    fn copy_name_keeps_extension_and_counts() {
+        assert_eq!(copy_name("a.txt", &[]), "a.txt");
+        assert_eq!(copy_name("a.txt", &["b.txt"]), "a.txt");
+        assert_eq!(copy_name("a.txt", &["a.txt"]), "a (copy).txt");
+        assert_eq!(
+            copy_name("a.txt", &["a.txt", "a (copy).txt"]),
+            "a (copy 2).txt"
+        );
+        assert_eq!(copy_name("notes", &["notes"]), "notes (copy)");
+        assert_eq!(
+            copy_name("notes", &["notes", "notes (copy)"]),
+            "notes (copy 2)"
+        );
+    }
+
+    #[test]
+    fn unique_name_counts_documents() {
+        assert_eq!(unique_name("New Document", &[]), "New Document");
+        assert_eq!(
+            unique_name("New Document", &["New Document"]),
+            "New Document (2)"
+        );
+        assert_eq!(
+            unique_name("New Document", &["New Document", "New Document (2)"]),
+            "New Document (3)"
+        );
     }
 
     #[test]
