@@ -61,7 +61,6 @@ window {
 .sidebar list.navigation-sidebar row:selected:hover {
   background-color: @noir_selected;
   color: @noir_accent;
-  font-weight: 500;
 }
 
 .sidebar list.navigation-sidebar row.sidebar-divider-row,
@@ -300,7 +299,6 @@ gridview:focus:focus-visible {
 
 .grid-cell.selected .grid-label {
   color: @noir_accent;
-  font-weight: 500;
 }
 
 .network-content {
@@ -489,7 +487,6 @@ columnview > listview > row > cell:not(:first-child) {
 
 .file-cell.selected .file-name {
   color: @noir_accent;
-  font-weight: 500;
 }
 
 .file-cell .mono {
