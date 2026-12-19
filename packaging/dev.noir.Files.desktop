@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Noir Files
+GenericName=File Manager
+Comment=Browse and manage files with the Terminal Noir theme
+Exec=noir-files
+Icon=dev.noir.Files
+Terminal=false
+Categories=Utility;FileTools;FileManager;GTK;
+Keywords=files;folders;explorer;noir;
+StartupWMClass=dev.noir.Files
+StartupNotify=true
