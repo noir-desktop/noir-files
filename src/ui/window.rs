@@ -344,16 +344,34 @@ pub fn build(app: &adw::Application) {
     // Pending server disconnect, set by right-click on a mounted server.
     let pending_unmount: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
 
+    // One open sidebar menu at a time: showing a new one closes the
+    // previous, so two grabbing popovers never share an anchor.
+    let open_sidebar_menu: Rc<RefCell<Option<gtk::PopoverMenu>>> = Rc::new(RefCell::new(None));
+    let show_sidebar_menu = {
+        let open_sidebar_menu = Rc::clone(&open_sidebar_menu);
+        Rc::new(
+            move |row: &gtk::ListBoxRow, rect: &gtk::gdk::Rectangle, menu: &gio::Menu| {
+                if let Some(old) = open_sidebar_menu.borrow_mut().take() {
+                    old.popdown();
+                    old.unparent();
+                }
+                let popover = gtk::PopoverMenu::from_model(Some(menu));
+                popover.set_parent(row);
+                popover.set_pointing_to(Some(rect));
+                popover.popup();
+                *open_sidebar_menu.borrow_mut() = Some(popover);
+            },
+        )
+    };
+
     // Right-click on a mounted server stashes its uri and opens the menu.
     let server_menu_handler: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)> = {
         let pending_unmount = Rc::clone(&pending_unmount);
+        let show_sidebar_menu = Rc::clone(&show_sidebar_menu);
         Rc::new(
             move |uri: String, row: gtk::ListBoxRow, rect: gtk::gdk::Rectangle| {
                 *pending_unmount.borrow_mut() = Some(uri);
-                let popover = gtk::PopoverMenu::from_model(Some(&context_menu::server_menu()));
-                popover.set_parent(&row);
-                popover.set_pointing_to(Some(&rect));
-                popover.popup();
+                show_sidebar_menu(&row, &rect, &context_menu::server_menu());
             },
         )
     };
@@ -361,13 +379,11 @@ pub fn build(app: &adw::Application) {
     // Right-click on a bookmark row stashes its uri and opens the menu.
     let bookmark_menu_handler: Rc<dyn Fn(String, gtk::ListBoxRow, gtk::gdk::Rectangle)> = {
         let pending_remove = Rc::clone(&pending_remove);
+        let show_sidebar_menu = Rc::clone(&show_sidebar_menu);
         Rc::new(
             move |uri: String, row: gtk::ListBoxRow, rect: gtk::gdk::Rectangle| {
                 *pending_remove.borrow_mut() = Some(uri);
-                let popover = gtk::PopoverMenu::from_model(Some(&context_menu::bookmark_menu()));
-                popover.set_parent(&row);
-                popover.set_pointing_to(Some(&rect));
-                popover.popup();
+                show_sidebar_menu(&row, &rect, &context_menu::bookmark_menu());
             },
         )
     };
@@ -532,7 +548,6 @@ pub fn build(app: &adw::Application) {
         &bookmark_menu_handler,
         &Location::Path(crate::places::home_dir()),
     );
-    sidebar.attach_bookmark_menu(Rc::clone(&bookmark_menu_handler));
 
     // Reload the sidebar when the bookmarks file changes outside the app.
     // The parent directory is watched because atomic saves (temp file
@@ -1445,23 +1460,7 @@ fn entry_from_info(enumerator: &gio::FileEnumerator, info: &gio::FileInfo) -> En
     let name = info.name().to_string_lossy().into_owned();
     let uri = enumerator.child(info).uri().to_string();
     let is_dir = info.file_type() == gio::FileType::Directory;
-    let icon_name = info
-        .icon()
-        .and_then(|icon| icon.to_string())
-        .map(|names| {
-            names
-                .split([' ', ','])
-                .next()
-                .unwrap_or("text-x-generic")
-                .to_string()
-        })
-        .unwrap_or_else(|| {
-            if is_dir {
-                "folder".to_string()
-            } else {
-                "text-x-generic".to_string()
-            }
-        });
+    let icon_name = crate::fsmodel::icon_name_for(info.icon(), is_dir);
     Entry {
         name,
         uri,
