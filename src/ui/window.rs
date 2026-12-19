@@ -139,9 +139,7 @@ pub fn build(app: &adw::Application) {
     }));
 
     let store = gio::ListStore::new::<BoxedAnyObject>();
-    let selection = gtk::SingleSelection::new(Some(store.clone()));
-    selection.set_autoselect(false);
-    selection.set_can_unselect(true);
+    let selection = gtk::MultiSelection::new(Some(store.clone()));
 
     // Bookmarks shared by the sidebar, the row menu and the shortcuts.
     // `None` until the first successful disk read; writes stay blocked
@@ -151,15 +149,15 @@ pub fn build(app: &adw::Application) {
 
     let menu_state: Rc<dyn Fn() -> Option<context_menu::MenuState>> = {
         let state = Rc::clone(&state);
-        let selection = selection.clone();
+        let menu_store = store.clone();
+        let menu_selection = selection.clone();
         let bookmarks = Rc::clone(&bookmarks);
         Rc::new(move || {
             let borrowed = state.borrow();
             let location = borrowed.current()?;
-            let selected = selection
-                .selected_item()
-                .and_downcast::<BoxedAnyObject>()
-                .map(|obj| obj.borrow::<Entry>().clone());
+            let selected = selected_entries(&menu_store, &menu_selection)
+                .into_iter()
+                .next();
             let bookmarked = selected.as_ref().is_some_and(|entry| {
                 bookmarks.borrow().as_ref().is_some_and(|rows| {
                     rows.iter().any(|row| match row {
@@ -590,10 +588,10 @@ pub fn build(app: &adw::Application) {
         });
     }
 
-    // Selection pill follows the selected row.
+    // Selection pill follows the selected rows.
     {
         let ctx = context();
-        selection.connect_selected_notify(move |_| {
+        selection.connect_selection_changed(move |_, _, _| {
             sync_pill(&ctx);
         });
     }
@@ -796,16 +794,17 @@ pub fn build(app: &adw::Application) {
     {
         let ctx = context();
         let actx = ActivateContext {
-            state: Rc::clone(&state),
             store: store.clone(),
             navigate: Rc::clone(&navigate),
             toasts: toasts.clone(),
         };
         let open = gio::SimpleAction::new("open-selection", None);
         open.connect_activate(move |_, _| {
-            let position = ctx.selection.selected();
-            if position != gtk::INVALID_LIST_POSITION {
-                activate_position(&actx, position);
+            if let Some(entry) = selected_entries(&ctx.store, &ctx.selection)
+                .into_iter()
+                .next()
+            {
+                activate_entry(&actx, &entry);
             }
         });
         window.add_action(&open);
@@ -971,7 +970,6 @@ pub fn build(app: &adw::Application) {
     // Both views share the model, the filter and the selection.
     {
         let ctx = ActivateContext {
-            state: Rc::clone(&state),
             store: store.clone(),
             navigate: Rc::clone(&navigate),
             toasts: toasts.clone(),
@@ -982,7 +980,6 @@ pub fn build(app: &adw::Application) {
     }
     {
         let ctx = ActivateContext {
-            state: Rc::clone(&state),
             store: store.clone(),
             navigate: Rc::clone(&navigate),
             toasts: toasts.clone(),
@@ -999,22 +996,27 @@ pub fn build(app: &adw::Application) {
 /// Shared row activation for the list and the grid.
 #[derive(Clone)]
 struct ActivateContext {
-    state: Rc<RefCell<State>>,
     store: gio::ListStore,
     navigate: Rc<dyn Fn(Location)>,
     toasts: adw::ToastOverlay,
 }
 
 fn activate_position(ctx: &ActivateContext, position: u32) {
-    let entry = selected_entry(&ctx.state, &ctx.store, position);
-    match entry {
-        Some(entry) if entry.is_dir => match gio::File::for_uri(&entry.uri).path() {
+    let entry = selected_entry(&ctx.store, position);
+    if let Some(entry) = entry {
+        activate_entry(ctx, &entry);
+    }
+}
+
+fn activate_entry(ctx: &ActivateContext, entry: &Entry) {
+    if entry.is_dir {
+        match gio::File::for_uri(&entry.uri).path() {
             Some(path) => (ctx.navigate)(Location::Path(path)),
             // Server and Trash children have no local path.
-            None => (ctx.navigate)(Location::Remote(entry.uri)),
-        },
-        Some(entry) => open_file(&ctx.toasts, &entry),
-        None => {}
+            None => (ctx.navigate)(Location::Remote(entry.uri.clone())),
+        }
+    } else {
+        open_file(&ctx.toasts, entry);
     }
 }
 
@@ -1023,7 +1025,7 @@ fn activate_position(ctx: &ActivateContext, position: u32) {
 struct NavContext {
     state: Rc<RefCell<State>>,
     store: gio::ListStore,
-    selection: gtk::SingleSelection,
+    selection: gtk::MultiSelection,
     toasts: adw::ToastOverlay,
     pathbar: PathBar,
     stack: gtk::Stack,
@@ -1120,23 +1122,17 @@ fn refill_visible(ctx: &NavContext) {
     ctx.empty.set_visible(visible.is_empty());
 }
 
-/// Show or hide the floating selection pill for the selected row.
+/// Show or hide the floating selection pill for the selected rows.
 fn sync_pill(ctx: &NavContext) {
-    let selected = ctx
-        .selection
-        .selected_item()
-        .and_downcast::<BoxedAnyObject>()
-        .map(|obj| obj.borrow::<Entry>().clone());
-    match selected {
-        Some(entry) => {
-            ctx.pill_text
-                .set_text(&format!("\"{}\" selected", entry.name));
-            ctx.pill_detail
-                .set_text(&format!("({})", entry.display_size()));
-            ctx.pill.set_visible(true);
-        }
-        None => ctx.pill.set_visible(false),
+    let entries = selected_entries(&ctx.store, &ctx.selection);
+    if entries.is_empty() {
+        ctx.pill.set_visible(false);
+        return;
     }
+    let (text, detail) = crate::selection::summary(&entries);
+    ctx.pill_text.set_text(&text);
+    ctx.pill_detail.set_text(&detail);
+    ctx.pill.set_visible(true);
 }
 
 /// Canonical file URI for highlight comparisons.
@@ -1158,16 +1154,24 @@ pub(crate) fn place_location(place: &Place) -> Location {
     }
 }
 
-fn selected_entry(
-    state: &Rc<RefCell<State>>,
-    store: &gio::ListStore,
-    position: u32,
-) -> Option<Entry> {
-    let _ = state;
+fn selected_entry(store: &gio::ListStore, position: u32) -> Option<Entry> {
     store
         .item(position)
         .and_downcast::<BoxedAnyObject>()
         .map(|obj| obj.borrow::<Entry>().clone())
+}
+
+/// Every selected entry in store order.
+fn selected_entries(store: &gio::ListStore, selection: &gtk::MultiSelection) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for position in 0..store.n_items() {
+        if selection.is_selected(position)
+            && let Some(entry) = selected_entry(store, position)
+        {
+            entries.push(entry);
+        }
+    }
+    entries
 }
 
 fn open_file(toasts: &adw::ToastOverlay, entry: &Entry) {
@@ -1183,7 +1187,7 @@ fn navigate_to(ctx: &NavContext, location: Location, record: bool) {
     // Every navigation clears the filter and the selection.
     ctx.filter.set_text("");
     ctx.state.borrow_mut().filter.clear();
-    ctx.selection.set_selected(gtk::INVALID_LIST_POSITION);
+    ctx.selection.unselect_all();
     ctx.pill.set_visible(false);
     // New folder only exists outside the Trash (and Network).
     ctx.new_folder.set_enabled(allows_ops(&location));
@@ -1275,20 +1279,26 @@ fn schedule_reload(ctx: &NavContext, watched: &str) {
                 return;
             }
             let Some(file) = location.file() else { return };
-            let keep = selected_entry_ctx(&ctx).map(|entry| entry.uri);
+            let keep: Vec<String> = selected_entries(&ctx.store, &ctx.selection)
+                .into_iter()
+                .map(|entry| entry.uri)
+                .collect();
             match read_dir(&file).await {
                 Ok(entries) => {
                     ctx.state.borrow_mut().entries = entries;
                     refill_visible(&ctx);
-                    if let Some(uri) = keep {
-                        let position = {
+                    if !keep.is_empty() {
+                        let positions: Vec<u32> = {
                             let state = ctx.state.borrow();
                             visible_entries(&state)
                                 .iter()
-                                .position(|entry| entry.uri == uri)
+                                .enumerate()
+                                .filter(|(_, entry)| keep.contains(&entry.uri))
+                                .map(|(position, _)| position as u32)
+                                .collect()
                         };
-                        if let Some(pos) = position {
-                            ctx.selection.set_selected(pos as u32);
+                        for position in positions {
+                            ctx.selection.select_item(position, false);
                         }
                     }
                 }
@@ -1323,12 +1333,11 @@ fn copy_text(toasts: &adw::ToastOverlay, text: &str) {
     }
 }
 
-/// Selected row, if any.
+/// First selected row, if any.
 fn selected_entry_ctx(ctx: &NavContext) -> Option<Entry> {
-    ctx.selection
-        .selected_item()
-        .and_downcast::<BoxedAnyObject>()
-        .map(|obj| obj.borrow::<Entry>().clone())
+    selected_entries(&ctx.store, &ctx.selection)
+        .into_iter()
+        .next()
 }
 
 /// Operations (rename, copy, move, trash) are valid on local folders
@@ -1535,7 +1544,8 @@ fn reload_selecting(ctx: &NavContext, select_uri: Option<String>) {
                             .map(|obj| obj.borrow::<Entry>().uri == uri)
                             .unwrap_or(false);
                         if matches {
-                            ctx.selection.set_selected(position);
+                            ctx.selection.unselect_all();
+                            ctx.selection.select_item(position, true);
                             break;
                         }
                     }
@@ -1813,11 +1823,12 @@ fn now_unix() -> i64 {
 }
 
 fn build_column_view(
-    selection: &gtk::SingleSelection,
+    selection: &gtk::MultiSelection,
     menu_state: &Rc<dyn Fn() -> Option<context_menu::MenuState>>,
     icons: &Rc<crate::icons::IconSet>,
 ) -> gtk::ColumnView {
     let view = gtk::ColumnView::new(Some(selection.clone()));
+    view.set_enable_rubberband(true);
 
     let name_factory = gtk::SignalListItemFactory::new();
     let name_selection = selection.clone();
@@ -1937,7 +1948,7 @@ enum CellKind {
 /// Text cell factory for the Size and Modified columns.
 fn text_factory(
     kind: CellKind,
-    selection: &gtk::SingleSelection,
+    selection: &gtk::MultiSelection,
     menu_state: &Rc<dyn Fn() -> Option<context_menu::MenuState>>,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();

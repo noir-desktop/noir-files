@@ -11,10 +11,10 @@ use super::context_menu;
 use crate::fsmodel::Entry;
 use crate::icons::IconSet;
 
-/// Grid view over the same `SingleSelection` as the list: same model,
+/// Grid view over the same `MultiSelection` as the list: same model,
 /// same filter, same selection, no reload when switching views.
 pub fn build_grid(
-    selection: &gtk::SingleSelection,
+    selection: &gtk::MultiSelection,
     menu_state: &Rc<dyn Fn() -> Option<context_menu::MenuState>>,
     icons: &Rc<IconSet>,
 ) -> gtk::GridView {
@@ -100,5 +100,6 @@ pub fn build_grid(
     grid.add_css_class("file-grid");
     grid.set_min_columns(4);
     grid.set_max_columns(8);
+    grid.set_enable_rubberband(true);
     grid
 }

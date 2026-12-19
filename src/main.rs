@@ -8,6 +8,7 @@ mod layout;
 mod monitor;
 mod ops;
 mod places;
+mod selection;
 mod server;
 mod ui;
 mod view;

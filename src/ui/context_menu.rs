@@ -72,7 +72,7 @@ pub fn popup(parent: &impl IsA<gtk::Widget>, rect: &gtk::gdk::Rectangle, state: 
 pub fn attach_row_menu(
     cell: &gtk::Box,
     item: &gtk::ListItem,
-    selection: &gtk::SingleSelection,
+    selection: &gtk::MultiSelection,
     menu_state: &Rc<dyn Fn() -> Option<MenuState>>,
 ) {
     let press = gtk::GestureClick::new();
@@ -84,7 +84,7 @@ pub fn attach_row_menu(
         let menu_state = Rc::clone(menu_state);
         move |gesture, _pressed, x, y| {
             gesture.set_state(gtk::EventSequenceState::Claimed);
-            selection.set_selected(item.position());
+            selection.select_item(item.position(), true);
             if let Some(state) = menu_state() {
                 let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
                 popup(&cell, &rect, &state);
@@ -99,7 +99,7 @@ pub fn attach_row_menu(
         let selection = selection.clone();
         let menu_state = Rc::clone(menu_state);
         move |widget, _| {
-            selection.set_selected(item.position());
+            selection.select_item(item.position(), true);
             if let Some(state) = menu_state() {
                 let rect = gtk::gdk::Rectangle::new(widget.width() / 2, widget.height() / 2, 1, 1);
                 popup(&cell, &rect, &state);
