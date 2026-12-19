@@ -32,12 +32,14 @@ pub fn normalize_server_uri(text: &str) -> Result<String, ServerError> {
     if text.contains(char::is_whitespace) {
         return Err(ServerError::Space);
     }
-    let with_scheme = if text.contains("://") {
-        let scheme = text.split("://").next().unwrap_or("");
-        if !matches!(scheme, "sftp" | "smb") {
+    let with_scheme = if let Some((scheme, rest)) = text.split_once("://") {
+        if scheme == "ssh" {
+            format!("sftp://{rest}")
+        } else if matches!(scheme, "sftp" | "smb") {
+            text.to_string()
+        } else {
             return Err(ServerError::InvalidScheme);
         }
-        text.to_string()
     } else {
         if !text
             .chars()
@@ -80,6 +82,14 @@ pub fn is_permission_denied(err: &glib::Error) -> bool {
     err.kind::<gio::IOErrorEnum>() == Some(gio::IOErrorEnum::PermissionDenied)
 }
 
+/// Whether the user cancelled or already handled the mount dialog.
+pub fn is_cancelled(err: &glib::Error) -> bool {
+    matches!(
+        err.kind::<gio::IOErrorEnum>(),
+        Some(gio::IOErrorEnum::Cancelled | gio::IOErrorEnum::FailedHandled)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +119,10 @@ mod tests {
         assert_eq!(
             normalize_server_uri("sftp://user@nas.local/x/"),
             Ok("sftp://user@nas.local/x/".to_string())
+        );
+        assert_eq!(
+            normalize_server_uri("ssh://nas.local/media"),
+            Ok("sftp://nas.local/media/".to_string())
         );
     }
 
@@ -141,10 +155,15 @@ mod tests {
     fn error_kinds_map_by_domain() {
         let mounted = glib::Error::new(gio::IOErrorEnum::AlreadyMounted, "mounted");
         let denied = glib::Error::new(gio::IOErrorEnum::PermissionDenied, "denied");
+        let cancelled = glib::Error::new(gio::IOErrorEnum::Cancelled, "cancelled");
+        let handled = glib::Error::new(gio::IOErrorEnum::FailedHandled, "handled");
         let other = glib::Error::new(gio::IOErrorEnum::Failed, "boom");
         assert!(is_already_mounted(&mounted));
         assert!(!is_already_mounted(&denied));
         assert!(is_permission_denied(&denied));
         assert!(!is_permission_denied(&other));
+        assert!(is_cancelled(&cancelled));
+        assert!(is_cancelled(&handled));
+        assert!(!is_cancelled(&other));
     }
 }
