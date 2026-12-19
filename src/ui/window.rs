@@ -1529,6 +1529,7 @@ fn build_column_view(
         let item = obj.downcast_ref::<gtk::ListItem>().expect("list item");
         let cell = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         cell.add_css_class("file-cell");
+        cell.add_css_class("name-cell");
         let icon = gtk::Image::new();
         let label = gtk::Label::new(None);
         label.add_css_class("file-name");
@@ -1625,12 +1626,17 @@ fn text_factory(
         CellKind::Size => gtk::Align::End,
         CellKind::Modified => gtk::Align::Start,
     };
+    let position = match kind {
+        CellKind::Size => "size-cell",
+        CellKind::Modified => "date-cell",
+    };
     let text_selection = selection.clone();
     let text_menu = Rc::clone(menu_state);
     factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().expect("list item");
         let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         cell.add_css_class("file-cell");
+        cell.add_css_class(position);
         let label = gtk::Label::new(None);
         label.add_css_class("file-name");
         label.add_css_class("mono");

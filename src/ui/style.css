@@ -204,14 +204,42 @@ columnview header button {
 }
 
 .file-cell {
-  padding: 0 12px;
+  padding: 6px 12px;
   border-radius: 6px;
   border: 1px solid transparent;
 }
 
-.file-cell.selected {
+/* Flush column cells: the theme pads every column cell, which would
+   split the selected row into separate boxes. Our own cells carry the
+   Paper padding instead, so the positional borders read as one box. */
+columnview > listview > row > cell,
+columnview > listview > row > cell:not(:first-child) {
+  padding: 0;
+  border: none;
+}
+
+/* One continuous box around the selected row: the name cell draws the
+   left half, the size cell the middle run and the date cell the right
+   half, so the three column cells read as a single border. */
+.name-cell.selected {
   background-color: @noir_selected;
-  border-color: @noir_accent;
+  border: 1px solid @noir_accent;
+  border-right: none;
+  border-radius: 6px 0 0 6px;
+}
+
+.size-cell.selected {
+  background-color: @noir_selected;
+  border-top: 1px solid @noir_accent;
+  border-bottom: 1px solid @noir_accent;
+  border-radius: 0;
+}
+
+.date-cell.selected {
+  background-color: @noir_selected;
+  border: 1px solid @noir_accent;
+  border-left: none;
+  border-radius: 0 6px 6px 0;
 }
 
 .file-cell .file-name {
