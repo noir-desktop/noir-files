@@ -8,6 +8,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  issues: write
 
 jobs:
   release-please:
@@ -61,3 +62,11 @@ jobs:
           git fetch --tags origin
           git branch -f "$BRANCH" "$TAG_NAME"
           git push origin "$BRANCH" --force
+
+      - name: Move released board items to Done
+        if: ${{ steps.release.outputs.release_created || steps.release_after_merge.outputs.release_created }}
+        continue-on-error: true
+        uses: noir-desktop/.github/project-release-done@main
+        with:
+          token: ${{ secrets.PROJECT_TOKEN }}
+          tag: ${{ steps.release_after_merge.outputs.tag_name || steps.release.outputs.tag_name }}
