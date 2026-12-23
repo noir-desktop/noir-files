@@ -8,6 +8,7 @@ license = "MIT"
 [dependencies]
 gtk4 = { version = "0.9", features = ["v4_18"] }
 libadwaita = { version = "0.7", features = ["v1_7"] }
+noir-ui = { git = "https://github.com/noir-desktop/noir-ui", tag = "v0.9.0" }
 gdk-pixbuf = { version = "0.20" }
 gio = { version = "0.20", features = ["v2_72"] }
 glib = { version = "0.20" }

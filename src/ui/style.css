@@ -111,28 +111,6 @@ window {
   padding: 0 12px;
 }
 
-.header-btn {
-  background-color: @noir_elevated;
-  background-image: none;
-  border: none;
-  box-shadow: none;
-  border-radius: 6px;
-  min-width: 28px;
-  min-height: 28px;
-  padding: 0;
-  color: @noir_text;
-}
-
-.header-btn:hover {
-  background-color: @noir_border;
-}
-
-.header-btn:disabled {
-  background-color: @noir_elevated;
-  color: @noir_faint;
-  opacity: 1;
-}
-
 .pathbar {
   background-color: @noir_base;
   border: 1px solid @noir_border;
@@ -184,27 +162,6 @@ window {
   color: @noir_text;
 }
 
-.header-filter {
-  background-color: @noir_base;
-  background-image: none;
-  border: 1px solid @noir_border;
-  border-radius: 6px;
-  min-height: 28px;
-  padding: 0 8px;
-  font-size: 13px;
-  color: @noir_text;
-  caret-color: @noir_accent;
-  box-shadow: none;
-}
-
-.header-filter:focus-within {
-  border-color: @noir_accent;
-}
-
-.header-filter > image {
-  color: @noir_muted;
-}
-
 .selection-pill {
   background-color: @noir_raised;
   border: 1px solid @noir_border;
@@ -234,27 +191,6 @@ window {
   border-radius: 6px;
   padding: 2px;
   min-height: 28px;
-}
-
-.view-switch button {
-  background-color: transparent;
-  background-image: none;
-  border: none;
-  box-shadow: none;
-  border-radius: 4px;
-  color: @noir_muted;
-  min-width: 24px;
-  min-height: 22px;
-  padding: 0;
-}
-
-.view-switch button:hover {
-  color: @noir_text;
-}
-
-.view-switch button:checked {
-  background-color: @noir_selected;
-  color: @noir_accent;
 }
 
 .file-grid {

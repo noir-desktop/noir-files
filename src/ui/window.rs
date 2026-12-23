@@ -110,7 +110,7 @@ const ATTRS: &str = "standard::name,standard::type,standard::size,time::modified
 pub fn build(app: &adw::Application) {
     let display = gtk::gdk::Display::default().expect("display");
     let css = gtk::CssProvider::new();
-    css.load_from_string(STYLE);
+    css.load_from_string(&(noir_ui::css::primitives(noir_ui::css::Variant::Dark) + STYLE));
     gtk::style_context_add_provider_for_display(
         &display,
         &css,
@@ -249,7 +249,7 @@ pub fn build(app: &adw::Application) {
 
     let sidebar_toggle = gtk::ToggleButton::new();
     sidebar_toggle.set_icon_name("sidebar-show-symbolic");
-    sidebar_toggle.add_css_class("header-btn");
+    sidebar_toggle.add_css_class("noir-button");
     sidebar_toggle.set_size_request(28, 28);
     sidebar_toggle.set_valign(gtk::Align::Center);
     sidebar_toggle.set_tooltip_text(Some("Show or hide the sidebar (F9, Ctrl+B)"));
@@ -262,13 +262,13 @@ pub fn build(app: &adw::Application) {
         .build();
 
     let back = gtk::Button::from_icon_name("go-previous-symbolic");
-    back.add_css_class("header-btn");
+    back.add_css_class("noir-button");
     back.set_size_request(28, 28);
     back.set_valign(gtk::Align::Center);
     back.set_tooltip_text(Some("Back"));
     back.set_sensitive(false);
     let forward = gtk::Button::from_icon_name("go-next-symbolic");
-    forward.add_css_class("header-btn");
+    forward.add_css_class("noir-button");
     forward.set_size_request(28, 28);
     forward.set_valign(gtk::Align::Center);
     forward.set_tooltip_text(Some("Forward"));
@@ -290,7 +290,7 @@ pub fn build(app: &adw::Application) {
 
     // Search button: opens the filter in place of the path bar.
     let search_button = gtk::Button::from_icon_name("system-search-symbolic");
-    search_button.add_css_class("header-btn");
+    search_button.add_css_class("noir-button");
     search_button.set_size_request(28, 28);
     search_button.set_valign(gtk::Align::Center);
     search_button.set_tooltip_text(Some("Filter (Ctrl+F)"));
@@ -301,7 +301,7 @@ pub fn build(app: &adw::Application) {
     // Live filter: replaces the path bar in the header while searching
     // (Ctrl+F), like Nautilus. It is hidden otherwise.
     let filter = gtk::SearchEntry::new();
-    filter.add_css_class("header-filter");
+    filter.add_css_class("noir-entry");
     filter.set_placeholder_text(Some("Filter current folder"));
     filter.set_hexpand(true);
     filter.set_size_request(-1, 28);
@@ -384,10 +384,12 @@ pub fn build(app: &adw::Application) {
     view_switch.set_valign(gtk::Align::Center);
     view_switch.set_size_request(-1, 28);
     let list_button = gtk::ToggleButton::new();
+    list_button.add_css_class("noir-chip");
     list_button.set_icon_name("view-list-symbolic");
     list_button.set_size_request(24, 22);
     list_button.set_tooltip_text(Some("List view"));
     let grid_button = gtk::ToggleButton::new();
+    grid_button.add_css_class("noir-chip");
     grid_button.set_icon_name("view-grid-symbolic");
     grid_button.set_size_request(24, 22);
     grid_button.set_tooltip_text(Some("Grid view"));
